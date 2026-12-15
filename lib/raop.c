@@ -308,18 +308,36 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
        video handlers are reached by their own URLs, so refuse those outright
        when HLS is not enabled, independently of CSeq. The six callbacks they
        use also have stubs now (see raop_init), so this is the outer of two
-       defences rather than the only one. */
+       defences rather than the only one.
+
+       The list is every URL the HTTP/1.1 table below dispatches. It first
+       missed /reverse, /server-info and /fp-setup2, and /fp-setup2 read its
+       body without checking there was one. The refusal itself also crashed:
+       httpd hands us a NULL response, and this filled it in without creating
+       it. So until 2026-12-14 one request carrying a CSeq header, from anyone
+       on the LAN, killed the receiver: any URL on the original list, through
+       this refusal, or a POST /fp-setup2 with no body, through its handler.
+       /play and an empty /fp-setup2 were both reproduced on the box before
+       the fix.
+
+       Every URL here is an HTTP/1.1 one, and an HTTP/1.1 reply with neither
+       a body length nor "Connection: close" leaves the client waiting for
+       the body to end. http_response_finish adds "Content-Length: 0" only to
+       a reply that has a Content-Type, so say it here. */
     if (!raop->hls_support && !ble && url) {
         static const char *video_urls[] = {
             "/play", "/scrub", "/rate", "/stop", "/playback-info",
             "/action", "/getProperty", "/setProperty",
+            "/reverse", "/server-info", "/fp-setup2",
         };
         for (size_t i = 0; i < sizeof(video_urls) / sizeof(video_urls[0]); i++) {
             size_t n = strlen(video_urls[i]);
             if (!strncmp(url, video_urls[i], n) && (url[n] == '\0' || url[n] == '?')) {
                 logger_log(raop->logger, LOGGER_INFO,
                            "refusing AirPlay video request %s: HLS support is not enabled", url);
+                *response = http_response_create();
                 http_response_init(*response, protocol, 403, "Forbidden");
+                http_response_add_header(*response, "Content-Length", "0");
                 goto finish;
             }
         }
@@ -348,11 +366,16 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                    sending a real pairing request, which cannot be closed here:
                    the eviction happens on first contact, before any
                    authentication could have taken place. */
+                /* /fp-setup is matched exactly, as the RTSP table does: a
+                   substring also matched /fp-setup2, the AirPlay-video
+                   request, so it ended the owner's session before reaching
+                   its handler. /pair-setup stays a substring on purpose; it
+                   covers /pair-setup-pin. */
                 bool starts_session =
                     !strcmp(method, "ANNOUNCE") || !strcmp(method, "SETUP") ||
                     (!strcmp(method, "POST") && url &&
                      (strstr(url, "/pair-setup") || strstr(url, "/pair-verify") ||
-                      strstr(url, "/pair-pin-start") || strstr(url, "/fp-setup")));
+                      strstr(url, "/pair-pin-start") || !strcmp(url, "/fp-setup")));
                 if (!starts_session) {
                     logger_log(raop->logger, LOGGER_INFO,
                                "%s %s from %s while another client is connected:"

@@ -797,13 +797,15 @@ raop_handler_options(raop_conn_t *conn,
    SDP in an ANNOUNCE first and then a SETUP whose parameters are in a
    "Transport:" request header with no body at all.
 
-   What it does NOT need, which is the whole reason this is implementable:
-   macOS sends "a=fpaeskey", a 72-byte FairPlay-wrapped key that
-   fairplay_decrypt() already takes, on a connection that has just completed
-   both fp-setup stages. shairport-sync parses "a=rsaaeskey" instead and needs
-   Apple's leaked AirPort Express private RSA key to unwrap it; we need no RSA
-   at all, and no Apple-Challenge either -- macOS sends none. Verified on the
-   wire 2026-10-17; see docs/airplay.md.
+   What macOS sends on the legacy record, "JetsonTV (Audio)", is
+   "a=rsaaeskey", unwrapped with the AirPort Express private key
+   (lib/airport_key.h, lib/rsakey.c), and an Apple-Challenge on its requests,
+   answered by raop_apple_challenge(). "a=fpaeskey" is still accepted, but
+   macOS's FairPlay key message is version 0x02, which lib/playfair cannot
+   unwrap; see raop_handler_announce. An earlier version of this comment said
+   macOS sent a=fpaeskey and no Apple-Challenge, so that neither RSA nor the
+   challenge was needed. Both turned out wrong on 2026-10-17; see
+   docs/airplay.md, "Three gates, and only the third was obvious".
 
    Classic RAOP has no mirroring stream, so a session on this path is audio by
    construction rather than by the sender's say-so. That is why it sits behind

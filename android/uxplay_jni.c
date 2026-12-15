@@ -209,7 +209,13 @@ static void cb_conn_feedback(void *cls) { (void)cls; }
 static void cb_report_client_request(void *cls, char *deviceid, char *model, char *name,
                                      bool *admit) {
     (void)cls;
-    *admit = true; /* access control is the pin, enforced before SETUP gets here */
+    /* Access control is the pin, but not all of it happens before SETUP gets
+       here. With "Allow audio without a code" on (open_audio, the default),
+       an unpaired sender that skips pair-verify reaches SETUP, and only its
+       mirroring stream is refused, inside the streams loop. A sender that
+       does run pair-verify with an unknown key is refused there, whatever
+       open_audio says. See pin_gate in lib/raop_handlers.h. */
+    *admit = true;
     JNIEnv *env = env_for_thread();
     if (env == NULL || g_host == NULL)
         return;
