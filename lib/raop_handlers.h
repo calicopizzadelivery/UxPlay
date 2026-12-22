@@ -19,11 +19,13 @@
  * functions and depends on raop internals */
 
 #include "dnssdint.h"
+#include "byteutils.h"
 #include "utils.h"
 #include "crypto.h"   /* rsa_aeskey_decrypt, for classic RAOP */
 #include <ctype.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#include <math.h>
 #include <plist/plist.h>
 #include <time.h>
 
@@ -68,6 +70,38 @@ static uint64_t pin_clock_ns(void) {
 typedef void (*raop_handler_t)(raop_conn_t *, http_request_t *,
                                http_response_t *, char **, int *);
 
+/* The plist in a request, or NULL. A sender's are a few kilobytes at the most,
+   and hold some dozens of objects. One nobody would send can unpack to many
+   times its own size, and until it has, nobody else is served. libplist has a
+   limit too, but it grows with the number of objects that the plist claims. */
+#define MAX_PLIST_SIZE     (64 * 1024)
+#define MAX_PLIST_OBJECTS  1024
+
+static plist_t
+raop_parse_plist(raop_t *raop, const char *data, int datalen)
+{
+    plist_t root_node = NULL;
+
+    if (!data || datalen < 32) {
+        return NULL;    /* less than the trailer that ends every binary plist */
+    }
+    uint64_t objects = byteutils_get_long_be((unsigned char *) data, datalen - 24);
+    if (datalen > MAX_PLIST_SIZE || objects > MAX_PLIST_OBJECTS) {
+        logger_log(raop->logger, LOGGER_WARNING, "a plist of %d bytes and %llu objects; ignored",
+                   datalen, (unsigned long long) objects);
+        return NULL;
+    }
+    plist_from_bin(data, datalen, &root_node);
+    return root_node;
+}
+
+/** Keep what a sender calls itself, for when its session starts. */
+static void
+raop_set_client_name(raop_conn_t *conn, const char *name)
+{
+    free(conn->client_name);
+    conn->client_name = name ? strdup(name) : NULL;
+}
 
 static void
 raop_handler_info(raop_conn_t *conn,
@@ -104,8 +138,7 @@ raop_handler_info(raop_conn_t *conn,
         int data_len = 0;
         data = http_request_get_data(request, &data_len);
         //parsing bplist
-        plist_t req_root_node = NULL;
-        plist_from_bin(data, data_len, &req_root_node);
+        plist_t req_root_node = raop_parse_plist(raop, data, data_len);
         plist_t req_qualifier_node = plist_dict_get_item(req_root_node, "qualifier");
         if (PLIST_IS_ARRAY(req_qualifier_node)) {
             plist_t req_string_node = plist_array_get_item(req_qualifier_node, 0);
@@ -339,8 +372,8 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
     if (request_datalen > 0) {
         char *header_str= NULL; 
         http_request_get_header_string(request, &header_str);
-        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str);
-        data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
+        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str ? header_str : "");
+        data_is_plist = (header_str && strstr(header_str,"apple-binary-plist") != NULL);
         free(header_str);
     }
     if (!data_is_plist) {
@@ -350,8 +383,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
     }
 
     /* process the pair-setup-pin request */
-    plist_t req_root_node = NULL;
-    plist_from_bin(request_data, request_datalen, &req_root_node);
+    plist_t req_root_node = raop_parse_plist(raop, request_data, request_datalen);
     plist_t req_method_node = plist_dict_get_item(req_root_node, "method");
     plist_t req_user_node = plist_dict_get_item(req_root_node, "user");
     plist_t req_pk_node = plist_dict_get_item(req_root_node, "pk");
@@ -363,7 +395,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         /* this is the initial pair-setup-pin request */
         const char *salt = NULL;
         char pin[6] = { '\0' };
-        const char *pk = NULL;
+        char *pk = NULL;
         int len_pk = 0, len_salt = 0;
         char *method = NULL;
         char *user = NULL;
@@ -409,6 +441,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         plist_t res_root_node = plist_new_dict();
         plist_t res_salt_node = plist_new_data(salt, len_salt);
         plist_t res_pk_node = plist_new_data(pk, len_pk);
+        free(pk);
         plist_dict_set_item(res_root_node, "pk", res_pk_node);	
         plist_dict_set_item(res_root_node, "salt", res_salt_node);
         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
@@ -518,6 +551,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         if (logger_debug) {
             char *str = utils_data_to_string((const unsigned char *) client_epk, client_epk_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_epk %d:\n%s\n", (int) client_epk_len, str);
+            free (str);
             str = utils_data_to_string((const unsigned char *) client_authtag, client_authtag_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_authtag  %d:\n%s\n", (int) client_authtag_len, str);
             free (str);
@@ -535,8 +569,9 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         } else {
             logger_log(raop->logger, LOGGER_DEBUG, "pair-pin-setup success\n");
         }
+        /* The client's key is now one that pin_knows_key() accepts, and what
+           counts is the pair-verify that proves it holds the other half. */
         pairing_session_set_setup_status(conn->session);
-        conn->pin_verified = true;
         /* Proved. Retire the code so it cannot be replayed, and disarm the
            budget: the next client must ask for a new one. */
         raop->pin = 0;
@@ -563,6 +598,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
         return;
     }
+    plist_free(req_root_node);   /* it was none of the three */
  authentication_failed:;
     http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
 }
@@ -602,27 +638,39 @@ raop_handler_pairsetup(raop_conn_t *conn,
     }
 }
 
+/* Has the owner of this key proved a pin, now or in the past? No register to
+   ask means that nobody is registered. */
+static bool
+pin_knows_key(raop_conn_t *conn, const unsigned char *pk)
+{
+    raop_t *raop = conn->raop;
+    if (pairing_session_check_pin_paired_key(conn->session, pk)) {
+        return true;
+    }
+    bool registered = false;
+    if (raop->callbacks.check_register) {
+        char *pk64 = NULL;
+        ed25519_pk_to_base64(pk, &pk64);
+        registered = pk64 && raop->callbacks.check_register(raop->callbacks.cls, pk64);
+        free(pk64);
+    }
+    return registered;
+}
+
 static void
 raop_handler_pairverify(raop_conn_t *conn,
                         http_request_t *request, http_response_t *response,
                         char **response_data, int *response_datalen)
 {
     raop_t *raop = conn->raop;
-    bool register_check = false;  
-    if (pairing_session_check_handshake_status(conn->session)) {
-        if (raop->use_pin) {
-            pairing_session_set_setup_status(conn->session);
-            register_check = true;
-            /* Standing comes from this check alone, whatever came before. */
-            conn->pin_verified = false;
-        } else {
-            return;
-        }
-    }
     unsigned char public_key[X25519_KEY_SIZE];
     unsigned char signature[PAIRING_SIG_SIZE];
     const unsigned char *data = NULL;
     int datalen = 0;
+
+    if (!raop->use_pin && pairing_session_check_handshake_status(conn->session)) {
+        return;
+    }
 
     data = (unsigned char *) http_request_get_data(request, &datalen);
     if (datalen < 4) {
@@ -635,32 +683,30 @@ raop_handler_pairverify(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
             return;
         }
-        /* We can fall through these errors, the result will just be garbage... */
-        if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
-        }
-        if (pairing_session_get_public_key(conn->session, public_key)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
-        }
-        if (pairing_session_get_signature(conn->session, signature)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
-        }
-        if (register_check) {
-            /* No register to check means nobody is registered. */
-            bool registered_client = false;
-            if (raop->callbacks.check_register) {
-                const unsigned char *pk = data + 4 + X25519_KEY_SIZE;
-                char *pk64 = NULL;
-                ed25519_pk_to_base64(pk, &pk64);
-                registered_client = raop->callbacks.check_register(raop->callbacks.cls, pk64);
-                free (pk64);
-            }
+        if (raop->use_pin) {
+            /* On every step 1, whatever came before it: the key named here is
+               the one that step 2 will be checked against, and it is only a
+               public key, which anyone on the network can read off the wire
+               and name. Asking once per connection let a client name a paired
+               device's key first and its own second.
 
-            if (!registered_client) {
+               A refusal comes before the handshake and leaves the session as
+               it was. The client never learns our half of the secret, and
+               audio without a code must not have its key mixed with it. */
+            conn->pin_verified = pin_knows_key(conn, data + 4 + X25519_KEY_SIZE);
+            if (!conn->pin_verified) {
                 http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
                 return;
             }
-            conn->pin_verified = true;
+            pairing_session_set_setup_status(conn->session);
+        }
+        if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE) ||
+            pairing_session_get_public_key(conn->session, public_key) ||
+            pairing_session_get_signature(conn->session, signature)) {
+            logger_log(raop->logger, LOGGER_ERR, "Error in the pair-verify handshake");
+            http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+            http_response_set_disconnect(response, 1);
+            return;
         }
         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
         if (*response_data) {
@@ -690,9 +736,8 @@ raop_handler_pairverify(raop_conn_t *conn,
 
 /* In pin mode nothing past pairing is served to a client that has not
    paired: proved the pin on this connection, or been found registered, and
-   then completed pair-verify. UxPlay's own pin mode only asked honest
-   clients to pair; a client could skip it and go straight to SETUP. */
-/** True when this connection has proved the pin on this connection. */
+   then completed pair-verify with that key. UxPlay's own pin mode only asked
+   honest clients to pair; a client could skip it and go straight to SETUP. */
 static bool
 pin_proved(raop_conn_t *conn)
 {
@@ -710,20 +755,24 @@ pin_gate(raop_conn_t *conn, http_response_t *response, const char *what)
         /* Deferred, not waived. An unpaired sender is let past fp-setup and
            the front of SETUP so that an audio-only client -- macOS Apple
            Music opens with fp-setup and never pairs -- can get as far as
-           declaring what it wants. The mirroring stream type is refused
-           inside the streams loop, which is the first point at which the
-           request says which it is.
+           declaring what it wants. If that is mirroring, SETUP refuses the
+           request before it has done anything.
 
            What that costs is real and is not only audio: an unpaired device
-           also reaches the FairPlay key exchange and the RTP and NTP setup
-           that precede the loop, and can push metadata, artwork and volume.
-           It cannot mirror.
+           also reaches the FairPlay key exchange and the RTP and NTP setup,
+           can push metadata, artwork and volume, and by starting a sound
+           stream takes over from whoever is playing. It cannot mirror.
 
            On by default, which was the user's call: the exposure is bounded
            by the LAN, because AirPlay here has no Bluetooth and no AWDL
            transport, and a television that silently refuses Apple Music is
            the worse failure. "Allow audio without a code" in Settings >
            System > AirPlay turns it off for anyone who disagrees. */
+        if (!conn->open_audio_logged) {
+            conn->open_audio_logged = true;
+            logger_log(raop->logger, LOGGER_INFO,
+                       "%s: this client has not paired; letting it through for sound only", what);
+        }
         return true;
     }
     logger_log(raop->logger, LOGGER_ERR, "%s refused: the client has not paired with the pin", what);
@@ -1082,6 +1131,7 @@ raop_handler_announce(raop_conn_t *conn,
     conn->classic_sr = sr;
     conn->classic_ct = codec;
     conn->classic_encrypted = encrypted;
+    raop_set_client_name(conn, http_request_get_header(request, "X-Apple-Client-Name"));
     conn->classic_raop = true;
 
     logger_log(raop->logger, LOGGER_INFO,
@@ -1206,6 +1256,51 @@ transport_port(const char *transport, const char *name)
     return 0;
 }
 
+#define STREAM_TYPE_AUDIO     96
+#define STREAM_TYPE_MIRRORING 110
+
+/** The type of one entry of a "streams" array, or 0 if it does not say. */
+static uint64_t
+stream_type(plist_t stream_node)
+{
+    uint64_t type = 0;
+    plist_t type_node = plist_dict_get_item(stream_node, "type");
+    if (PLIST_IS_UINT(type_node)) {
+        plist_get_uint_val(type_node, &type);
+    }
+    return type;
+}
+
+/** How many streams of this type a SETUP or TEARDOWN names. */
+static int
+names_stream(plist_t streams_node, uint64_t type)
+{
+    int named = 0;
+    int count = PLIST_IS_ARRAY(streams_node) ? (int) plist_array_get_size(streams_node) : 0;
+    for (int i = 0; i < count; i++) {
+        named += (stream_type(plist_array_get_item(streams_node, i)) == type);
+    }
+    return named;
+}
+
+/** Whether to answer a request with 400 for what its "streams" array holds.
+    A sender has one stream of picture and one of sound. Each one named here is
+    set up or looked for in turn, with everybody else waiting. */
+static bool
+refuse_streams(raop_t *raop, plist_t streams_node, http_response_t *response)
+{
+    if (!PLIST_IS_ARRAY(streams_node) ||
+        (plist_array_get_size(streams_node) <= 8 &&   /* first: the others walk the array */
+         names_stream(streams_node, STREAM_TYPE_AUDIO) <= 1 &&
+         names_stream(streams_node, STREAM_TYPE_MIRRORING) <= 1)) {
+        return false;
+    }
+    logger_log(raop->logger, LOGGER_WARNING, "refusing a request that names %u streams",
+               plist_array_get_size(streams_node));
+    http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+    return true;
+}
+
 /** The classic RAOP SETUP: everything it needs arrived in ANNOUNCE except the
     sender's two port numbers, which are in the Transport header. */
 static void
@@ -1231,33 +1326,13 @@ raop_handler_setup_classic(raop_conn_t *conn, const char *transport,
         return;
     }
 
-    /* A second SETUP on the same connection would otherwise leak the first
-       session's threads and sockets. The AirPlay 2 path above NULLs these
-       without destroying them; do not copy that here.
-
-       Order matters, and it is the order conn_destroy uses: rtp, then mirror,
-       then ntp. Both raop_rtp and raop_rtp_mirror cache the raop_ntp pointer
-       (raop_rtp.c:152, raop_rtp_mirror.c:149) and neither clears it on stop,
-       so destroying ntp first would leave the mirror thread writing into
-       freed memory -- raop_ntp_set_video_arrival_offset is a bare unguarded
-       store of a value taken straight off the wire. The mirror is created
-       unconditionally by the AirPlay 2 ekey/eiv block, for audio-only
-       sessions too, so it can be live here even though classic RAOP has no
-       video of its own. */
-    if (conn->raop_rtp) {
-        raop_rtp_stop(conn->raop_rtp);
-        raop_rtp_destroy(conn->raop_rtp);
-        conn->raop_rtp = NULL;
-    }
-    if (conn->raop_rtp_mirror) {
-        raop_rtp_mirror_stop(conn->raop_rtp_mirror);
-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-        conn->raop_rtp_mirror = NULL;
-    }
-    if (conn->raop_ntp) {
-        /* raop_ntp_destroy stops it itself (raop_ntp.c:201) */
-        raop_ntp_destroy(conn->raop_ntp);
-        conn->raop_ntp = NULL;
+    /* A second SETUP on the same connection starts again from nothing. The
+       mirror can be live here even though classic RAOP has no video of its
+       own: the AirPlay 2 ekey/eiv block creates one for audio-only sessions
+       too. */
+    raop_end_session(conn);
+    if (!raop_begin_session(conn, response)) {
+        return;
     }
 
     char remote[40] = { 0 };
@@ -1266,6 +1341,7 @@ raop_handler_setup_classic(raop_conn_t *conn, const char *transport,
     if (!len || len > (int) sizeof(remote)) {
         logger_log(raop->logger, LOGGER_ERR,
                    "classic SETUP: could not render the client address; cannot reply to it");
+        raop_end_session(conn);
         http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
         return;
     }
@@ -1279,6 +1355,7 @@ raop_handler_setup_classic(raop_conn_t *conn, const char *transport,
                                    timing_rport, &time_protocol);
     if (!conn->raop_ntp) {
         logger_log(raop->logger, LOGGER_ERR, "classic SETUP: raop_ntp_init failed");
+        raop_end_session(conn);
         http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
         return;
     }
@@ -1289,6 +1366,7 @@ raop_handler_setup_classic(raop_conn_t *conn, const char *transport,
                                    conn->classic_encrypted ? conn->classic_aesiv : NULL);
     if (!conn->raop_rtp) {
         logger_log(raop->logger, LOGGER_ERR, "classic SETUP: raop_rtp_init failed");
+        raop_end_session(conn);
         http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
         return;
     }
@@ -1320,9 +1398,7 @@ raop_handler_setup_classic(raop_conn_t *conn, const char *transport,
         logger_log(raop->logger, LOGGER_ERR,
                    "classic SETUP: audio sockets failed to bind (control=%u data=%u)",
                    control_lport, data_lport);
-        raop_rtp_stop(conn->raop_rtp);
-        raop_rtp_destroy(conn->raop_rtp);
-        conn->raop_rtp = NULL;
+        raop_end_session(conn);
         http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
         return;
     }
@@ -1384,7 +1460,7 @@ raop_handler_setup(raop_conn_t *conn,
     }
 
     /* Classic RAOP SETUP: no body at all, parameters in a Transport: header.
-       This must branch BEFORE plist_from_bin below -- falling through does not
+       This must branch BEFORE the plist is parsed below -- falling through does not
        crash, it answers 200 with an empty dict and no Transport header, and a
        silent success is worse for the sender than an honest refusal. */
     const char *transport = http_request_get_header(request, "Transport");
@@ -1394,11 +1470,29 @@ raop_handler_setup(raop_conn_t *conn,
     }
 
     // Parsing bplist
-    plist_t req_root_node = NULL;
-    plist_from_bin(data, data_len, &req_root_node);
+    plist_t req_root_node = raop_parse_plist(raop, data, data_len);
     plist_t req_ekey_node = plist_dict_get_item(req_root_node, "ekey");
     plist_t req_eiv_node = plist_dict_get_item(req_root_node, "eiv");
-	
+    plist_t req_streams_node = plist_dict_get_item(req_root_node, "streams");
+
+    if (refuse_streams(raop, req_streams_node, response)) {
+        plist_free(req_root_node);
+        return;
+    }
+
+    /* An unpaired sender can be here for sound: see pin_gate. Mirroring is no
+       part of that bargain, and this is the first point where a request says
+       which it is after. It is refused whole, before any of it is acted on:
+       refusing it in the loop below left whatever stood before it in the same
+       request already running. */
+    if (raop->use_pin && !pin_proved(conn) && names_stream(req_streams_node, STREAM_TYPE_MIRRORING)) {
+        logger_log(raop->logger, LOGGER_ERR,
+                   "SETUP: mirroring refused, the client has not paired with the pin");
+        http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+        plist_free(req_root_node);
+        return;
+    }
+
     // For the response
     plist_t res_root_node = plist_new_dict();
 
@@ -1529,6 +1623,9 @@ raop_handler_setup(raop_conn_t *conn,
                     strncat(response_text, "\"", 80 - strlen(response_text) - 1);
                     http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
                     http_response_add_header(response, "WWW-Authenticate", response_text);
+                    plist_mem_free(deviceID);
+                    plist_free(res_root_node);
+                    plist_free(req_root_node);
                     return;
                 }
             }
@@ -1550,15 +1647,16 @@ raop_handler_setup(raop_conn_t *conn,
             char *client_device_id = NULL;
             char *client_pk = NULL;   /* encoded as null-terminated  base64 string, must be freed*/
             get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
-            if (client_pk && !strcmp(deviceID, client_device_id)) { 
+            if (client_pk && client_device_id && !strcmp(deviceID, client_device_id)) { 
                 raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
-                free (client_pk);
             }
+            free (client_pk);
         }
         plist_mem_free(deviceID);
         deviceID = NULL;
         plist_mem_free(model);
         model = NULL;
+        raop_set_client_name(conn, name);
         plist_mem_free(name);
         name = NULL;
         if (admit_client == false) {
@@ -1592,6 +1690,15 @@ raop_handler_setup(raop_conn_t *conn,
         }
         int ret = fairplay_decrypt(conn->fairplay, (unsigned char*) eaeskey, aeskey);
         logger_log(raop->logger, LOGGER_DEBUG, "fairplay_decrypt ret = %d", ret);
+        if (ret) {
+            /* no fp-setup before this, or one we cannot use: there is no key,
+               and what the client sends would play as noise */
+            logger_log(raop->logger, LOGGER_ERR, "SETUP: could not unwrap the session key");
+            http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
         if (logger_debug) {
             char *str = utils_data_to_string(aeskey, 16, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aeskey (fairplay-decrypted from ekey):\n%s", str);
@@ -1647,11 +1754,11 @@ raop_handler_setup(raop_conn_t *conn,
         }
 
         // Time port
+        uint8_t remote_control_only = 0;
         plist_t req_is_remote_control_only_node = plist_dict_get_item(req_root_node, "isRemoteControlOnly");
         if (req_is_remote_control_only_node) {
-	    uint8_t bool_val = 0;
-	    plist_get_bool_val(req_is_remote_control_only_node, &bool_val);  
-            if (bool_val) {
+	    plist_get_bool_val(req_is_remote_control_only_node, &remote_control_only);
+            if (remote_control_only) {
                 logger_log(raop->logger, LOGGER_ERR, "Client specified AirPlay2 \"Remote Control\" protocol\n"
 			   " Only AirPlay v1 protocol (using NTP and timing port) is supported");
             }
@@ -1693,9 +1800,22 @@ raop_handler_setup(raop_conn_t *conn,
         }
         unsigned short timing_lport = raop->timing_lport;
 
-        conn->raop_ntp = NULL;
-        conn->raop_rtp = NULL;
-        conn->raop_rtp_mirror = NULL;
+        /* A second key SETUP on the same connection starts again from
+           nothing. It used to put new objects over the old ones, whose
+           threads and sockets then stayed for good. */
+        raop_end_session(conn);
+
+        /* From here a paired sender is the one being played. One that has not
+           paired is not yet: it may be after the mirroring that it will be
+           refused, and should not end somebody's session for that. Nor is a
+           remote control, which streams nothing. If either does start a
+           stream, it takes over then. */
+        if (!remote_control_only && (!raop->use_pin || pin_proved(conn)) && !raop_begin_session(conn, response)) {
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
+
         char remote[40] = { 0 };
         int len = utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, remote, (int) sizeof(remote));
         if (!len || len > (int) sizeof(remote)) {
@@ -1708,11 +1828,21 @@ raop_handler_setup(raop_conn_t *conn,
         }
         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
-        raop_ntp_start(conn->raop_ntp, &timing_lport);
-        conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
-                                       remote, conn->remotelen, aeskey, aesiv);
-        conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
-                                                     conn->raop_ntp, remote, conn->remotelen, aeskey);
+        if (conn->raop_ntp) {
+            raop_ntp_start(conn->raop_ntp, &timing_lport);
+            conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
+                                           remote, conn->remotelen, aeskey, aesiv);
+            conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
+                                                         conn->raop_ntp, remote, conn->remotelen, aeskey);
+        }
+        if (!conn->raop_rtp || !conn->raop_rtp_mirror) {
+            logger_log(raop->logger, LOGGER_ERR, "SETUP: could not create the session");
+            raop_end_session(conn);
+            http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
 
         /* the event port is not used in mirror mode or audio mode */
         unsigned short event_port = 0;
@@ -1725,35 +1855,33 @@ raop_handler_setup(raop_conn_t *conn,
     }
 
     // Process stream setup requests
-    plist_t req_streams_node = plist_dict_get_item(req_root_node, "streams");
+    if (names_stream(req_streams_node, STREAM_TYPE_AUDIO) || names_stream(req_streams_node, STREAM_TYPE_MIRRORING)) {
+        bool ready = (conn->raop_rtp && conn->raop_rtp_mirror);
+        if (!ready) {
+            /* The renderers would already be told about the new stream below,
+               and somebody else's may be playing. */
+            logger_log(raop->logger, LOGGER_ERR, "SETUP: a stream before the SETUP with its keys");
+            http_response_init(response, "RTSP/1.0", 455, "Method Not Valid in This State");
+            http_response_set_disconnect(response, 1);
+        }
+        if (!ready || (!conn->session_active && !raop_begin_session(conn, response))) {
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
+    }
     if (PLIST_IS_ARRAY(req_streams_node)) {
         plist_t res_streams_node = plist_new_array();
 
         int count = plist_array_get_size(req_streams_node);
         for (int i = 0; i < count; i++) {
             plist_t req_stream_node = plist_array_get_item(req_streams_node, i);
-            plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
-            uint64_t type;
-            plist_get_uint_val(req_stream_type_node, &type);
+            uint64_t type = stream_type(req_stream_node);
             logger_log(raop->logger, LOGGER_DEBUG, "type = %llu", type);
 
             switch (type) {
-            case 110: {
-                // Mirroring
-                if (raop->use_pin && !pin_proved(conn)) {
-                    /* Only reachable with open_audio on: the gate above let
-                       this connection through without a pin so that audio
-                       could work. Mirroring is not part of that bargain, and
-                       this is the first point where the request says which it
-                       is -- so the exemption cannot be something the sender
-                       chooses by declaring itself audio-only. */
-                    logger_log(raop->logger, LOGGER_ERR,
-                               "SETUP: mirroring refused, the client has not paired with the pin");
-                    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
-                    plist_free(req_root_node);
-                    plist_free(res_streams_node);
-                    return;
-                }
+            case STREAM_TYPE_MIRRORING: {
+                // Mirroring. Refused above if the client has to pair first and has not.
                 raop_destroy_airplay_video(raop, -1);  //cleanup any hls data still present when mirror video starts
                 unsigned short dport = raop->mirror_data_lport;
                 plist_t stream_id_node = plist_dict_get_item(req_stream_node, "streamConnectionID");
@@ -1763,6 +1891,8 @@ raop_handler_setup(raop_conn_t *conn,
                            " key and iv): %llu", stream_connection_id);
 
                 if (conn->raop_rtp_mirror) {
+                    /* one still running is over: it must not see its key change */
+                    raop_rtp_mirror_stop(conn->raop_rtp_mirror);
                     raop_rtp_mirror_init_aes(conn->raop_rtp_mirror, &stream_connection_id);
                     raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
                     logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
@@ -1771,17 +1901,26 @@ raop_handler_setup(raop_conn_t *conn,
                     http_response_set_disconnect(response, 1);
                 }
 
+                if (!dport) {
+                    logger_log(raop->logger, LOGGER_ERR, "SETUP: could not open a port for the mirroring stream");
+                    http_response_set_disconnect(response, 1);
+                }
+
                 plist_t res_stream_node = plist_new_dict();
                 plist_t res_stream_data_port_node = plist_new_uint(dport);
-                plist_t res_stream_type_node = plist_new_uint(110);
+                plist_t res_stream_type_node = plist_new_uint(STREAM_TYPE_MIRRORING);
                 plist_dict_set_item(res_stream_node, "dataPort", res_stream_data_port_node);
                 plist_dict_set_item(res_stream_node, "type", res_stream_type_node);
                 plist_array_append_item(res_streams_node, res_stream_node);
 
                 break;
                 }
-            case 96: {
-                // Audio
+            case STREAM_TYPE_AUDIO: {
+                // Audio. One still running is over, and its last packets must not reach
+                // the renderer that audio_get_format is about to set up for this one.
+                if (conn->raop_rtp) {
+                    raop_rtp_stop(conn->raop_rtp);
+                }
                 unsigned short cport = raop->control_lport, dport = raop->data_lport; 
                 unsigned short remote_cport = 0;
                 unsigned char ct = 0;
@@ -1838,10 +1977,15 @@ raop_handler_setup(raop_conn_t *conn,
                     http_response_set_disconnect(response, 1);
                 }
 
+                if (!cport || !dport) {
+                    logger_log(raop->logger, LOGGER_ERR, "SETUP: could not open ports for the audio stream");
+                    http_response_set_disconnect(response, 1);
+                }
+
                 plist_t res_stream_node = plist_new_dict();
                 plist_t res_stream_data_port_node = plist_new_uint(dport);
                 plist_t res_stream_control_port_node = plist_new_uint(cport);
-                plist_t res_stream_type_node = plist_new_uint(96);
+                plist_t res_stream_type_node = plist_new_uint(STREAM_TYPE_AUDIO);
                 plist_dict_set_item(res_stream_node, "dataPort", res_stream_data_port_node);
                 plist_dict_set_item(res_stream_node, "controlPort", res_stream_control_port_node);
                 plist_dict_set_item(res_stream_node, "type", res_stream_type_node);
@@ -1885,6 +2029,7 @@ raop_handler_get_parameter(raop_conn_t *conn,
     data = http_request_get_data(request, &datalen);
     if (!strcmp(content_type, "text/parameters")) {
         const char *current = data;
+        bool unknown_logged = false;   /* a body can hold millions of lines */
 
         while (current && (datalen - (current - data) > 0)) {
             const char *next;
@@ -1910,9 +2055,10 @@ raop_handler_get_parameter(raop_conn_t *conn,
             }
 
             if ((datalen - (next - data) >= 2) && !strncmp(next, "\r\n", 2)) {
-                if ((next - current) > 0) {
-                    logger_log(raop->logger, LOGGER_WARNING,
-                               "Found an unknown parameter: %.*s", (next - current), current);
+                if ((next - current) > 0 && !unknown_logged) {
+                    unknown_logged = true;
+                    logger_log(raop->logger, LOGGER_WARNING, "Found an unknown parameter: %.*s",
+                               (int) (next - current > 64 ? 64 : next - current), current);
                 }
                 current = next + 2;
             } else {
@@ -1959,10 +2105,11 @@ raop_handler_set_parameter(raop_conn_t *conn,
             memcpy(datastr, data, datalen);
             if ((datalen >= 8) && !strncmp(datastr, "volume: ", 8)) {
                 float vol = 0.0f;
-                sscanf(datastr+8, "%f", &vol);
-                if (raop_rtp_is_running(conn->raop_rtp)) {
+                if (sscanf(datastr+8, "%f", &vol) != 1 || isnan(vol)) {
+                    logger_log(raop->logger, LOGGER_WARNING, "SET_PARAMETER: ignoring a volume that is not a number");
+                } else if (raop_rtp_is_running(conn->raop_rtp)) {
                     raop_rtp_set_volume(conn->raop_rtp, vol);
-                } else if (raop->callbacks.audio_set_volume) {
+                } else if (conn->session_active && raop->callbacks.audio_set_volume) {
                     /* set volume in playbin (hls) */
                     raop->callbacks.audio_set_volume(raop->callbacks.cls, vol);
                 }
@@ -2007,8 +2154,7 @@ raop_handler_audiomode(raop_conn_t *conn,
     char *audiomode = NULL;
     int data_len = 0;
     data = http_request_get_data(request, &data_len);
-    plist_t req_root_node = NULL;
-    plist_from_bin(data, data_len, &req_root_node);
+    plist_t req_root_node = raop_parse_plist(raop, data, data_len);
     plist_t req_audiomode_node = plist_dict_get_item(req_root_node, "audioMode");
     plist_get_string_val(req_audiomode_node, &audiomode);
     if (audiomode) {
@@ -2080,59 +2226,42 @@ raop_handler_teardown(raop_conn_t *conn,
     conn->classic_raop = false;
     const char *data = NULL;
     int data_len = 0;
-    bool teardown_96 = false, teardown_110 = false;
     data = http_request_get_data(request, &data_len);
-    plist_t req_root_node = NULL;
-    plist_from_bin(data, data_len, &req_root_node);
+    plist_t req_root_node = raop_parse_plist(raop, data, data_len);
     plist_t req_streams_node = plist_dict_get_item(req_root_node, "streams");
-    /* Process stream teardown requests */
-    if (PLIST_IS_ARRAY(req_streams_node)) {
-        uint64_t val = 0;
-        int count = plist_array_get_size(req_streams_node);
-        for (int i = 0; i < count; i++) {
-            plist_t req_stream_node = plist_array_get_item(req_streams_node,i);
-            plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
-            plist_get_uint_val(req_stream_type_node, &val);
-            if (val == 96) {
-                teardown_96 = true;
-            } else if (val == 110) { 
-                teardown_110 = true;
-            }
-        }
+    if (refuse_streams(raop, req_streams_node, response)) {
+        plist_free(req_root_node);
+        return;
     }
+    bool teardown_96 = names_stream(req_streams_node, STREAM_TYPE_AUDIO);
+    bool teardown_110 = names_stream(req_streams_node, STREAM_TYPE_MIRRORING);
     plist_free(req_root_node);
     logger_log(raop->logger, LOGGER_DEBUG, "TEARDOWN request,  96=%d, 110=%d", teardown_96, teardown_110);
   
     http_response_add_header(response, "Connection", "close");
   
-    if (teardown_96) {
-        if (conn->raop_rtp) {
-            /* Stop our audio RTP session */
-            raop_rtp_stop(conn->raop_rtp);
-            /* stop any  coverart rendering */
-            if (raop->callbacks.audio_stop_coverart_rendering) {
-                raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
-            }
+    if (teardown_96 && conn->raop_rtp) {
+        /* Stop our audio RTP session */
+        raop_rtp_stop(conn->raop_rtp);
+        /* stop any  coverart rendering */
+        if (raop->callbacks.audio_stop_coverart_rendering) {
+            raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
         }
-    } else if (teardown_110) {
-        if (raop->hls_pending) {
-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
-        } else {
-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
-        }
-        if (conn->raop_rtp_mirror) {
+    }
+    /* The video renderer is shared, so only the connection that is being played
+       resets it, and only once its own thread has stopped feeding it. A classic
+       session has no mirroring to stop. */
+    bool had_session = conn->session_active;
+    if (teardown_110 && had_session && conn->raop_rtp_mirror) {
         /* Stop our video RTP session */
-            raop_rtp_mirror_stop(conn->raop_rtp_mirror);
-        }
-    } else {
+        raop_rtp_mirror_stop(conn->raop_rtp_mirror);
+        raop->callbacks.video_reset(raop->callbacks.cls, raop->hls_pending ? RESET_TYPE_RTP_TO_HLS_TEARDOWN :
+                                    RESET_TYPE_RTP_SHUTDOWN);
+    }
+    if (!teardown_96 && !teardown_110) {
         /* Destroy our sessions */
-        if (conn->raop_rtp) {
-            raop_rtp_destroy(conn->raop_rtp);
-            conn->raop_rtp = NULL;
-        }
-        if (conn->raop_rtp_mirror) {
-            raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-            conn->raop_rtp_mirror = NULL;
+        raop_end_session(conn);
+        if (had_session) {
             /*fix for iOS >= 27 (does not send teardown_110 when mirrroring is stopped) */
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
         }

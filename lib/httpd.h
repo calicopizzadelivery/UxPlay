@@ -15,6 +15,8 @@
 #ifndef HTTPD_H
 #define HTTPD_H
 
+#include <stdbool.h>
+
 #include "logger.h"
 #include "http_request.h"
 #include "http_response.h"
@@ -35,9 +37,14 @@ struct httpd_callbacks_s {
                        int remotelen, unsigned int zone_id);
     void  (*conn_request)(void *ptr, http_request_t *request, http_response_t **response);
     void  (*conn_destroy)(void *ptr);
+    /* optional: whether this connection has a session, and so must not be
+       given up to make room for another */
+    bool  (*conn_has_session)(void *ptr);
 };
 typedef struct httpd_callbacks_s httpd_callbacks_t;
 bool httpd_nohold(httpd_t *httpd);
+bool httpd_has_other_session(httpd_t *httpd, void *user_data);
+int httpd_remove_other_sessions(httpd_t *httpd, void *user_data);
 void httpd_remove_known_connections(httpd_t *httpd);
 void httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type);
 

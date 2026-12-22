@@ -58,7 +58,7 @@ static raop_t *g_raop;
 static dnssd_t *g_dnssd;
 
 static jmethodID m_nsd_register, m_nsd_unregister;
-static jmethodID m_conn_init, m_conn_destroy, m_conn_reset, m_client;
+static jmethodID m_session_start, m_session_end, m_conn_reset, m_client;
 static jmethodID m_video_codec, m_video_frame, m_video_state, m_video_size, m_mirror_running;
 static jmethodID m_audio_format, m_audio_pcm, m_audio_encoded, m_audio_flush, m_volume;
 static jmethodID m_metadata, m_coverart, m_progress;
@@ -95,11 +95,31 @@ static bool check_exception(JNIEnv *env, const char *where) {
     return false;
 }
 
+/* NULL if the heap has no room for it, with nothing left pending: calling into
+   Java with an exception outstanding is not allowed. */
 static jbyteArray to_bytes(JNIEnv *env, const void *data, int len) {
     jbyteArray arr = (*env)->NewByteArray(env, len);
-    if (arr != NULL && len > 0)
+    if (arr == NULL)
+        check_exception(env, "NewByteArray");
+    else if (len > 0)
         (*env)->SetByteArrayRegion(env, arr, 0, len, (const jbyte *)data);
     return arr;
+}
+
+static jclass g_string;          /* java.lang.String */
+static jmethodID m_string_init;
+static jstring g_utf8;
+
+/* Something a sender wrote. NewStringUTF is not for that: it wants well-formed
+   text in Java's own variant of UTF-8, where even an emoji is an error, and a
+   checking VM aborts over it. This puts a mark in place of what is malformed. */
+static jstring to_text(JNIEnv *env, const char *s) {
+    jbyteArray bytes = s ? to_bytes(env, s, (int) strlen(s)) : NULL;
+    if (bytes == NULL)
+        return NULL;
+    jstring text = (*env)->NewObject(env, g_string, m_string_init, bytes, g_utf8);
+    (*env)->DeleteLocalRef(env, bytes);
+    return check_exception(env, "String") ? NULL : text;
 }
 
 /* --------------------------------------------------------------- time -- */
@@ -112,11 +132,7 @@ static int64_t clock_ns(clockid_t clock) {
 
 static pthread_mutex_t g_clock_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_remote_clock_offset;
-static int g_open_connections;
 
-/* The sender's clock mapped onto ours, fixed by the first frame of a
-   connection, exactly as uxplay.cpp does. Then shifted from REALTIME to
-   MONOTONIC for Java. */
 /** Read a boolean system property. The Java side reads most of our settings,
     but this one is consulted below JNI while the mDNS records are built. */
 static bool prop_bool(const char *name, bool dflt) {
@@ -128,6 +144,9 @@ static bool prop_bool(const char *name, bool dflt) {
            strcmp(buf, "on") == 0;
 }
 
+/* The sender's clock mapped onto ours, fixed by the first frame of a session,
+   exactly as uxplay.cpp does. Then shifted from REALTIME to MONOTONIC for
+   Java. */
 static int64_t presentation_time_ns(uint64_t ntp_local, uint64_t ntp_remote) {
     pthread_mutex_lock(&g_clock_lock);
     if (g_remote_clock_offset == 0) {
@@ -176,24 +195,25 @@ static void call_void(jmethodID m, const char *where) {
     check_exception(env, where);
 }
 
-static void cb_conn_init(void *cls) {
+/* A session, not a connection: anything on the network can open and close
+   connections, and one sender opens several. Counting those instead kept the
+   first sender's clock, and its picture on the screen, when a second took
+   over, because the count never reached zero between them. */
+static void cb_session_start(void *cls, const char *name) {
     (void)cls;
     pthread_mutex_lock(&g_clock_lock);
-    g_open_connections++;
+    g_remote_clock_offset = 0; /* this sender brings a clock of its own */
     pthread_mutex_unlock(&g_clock_lock);
-    call_void(m_conn_init, "onConnInit");
+    JNIEnv *env = env_for_thread();
+    if (env == NULL || g_host == NULL)
+        return;
+    jstring jname = to_text(env, name);
+    (*env)->CallVoidMethod(env, g_host, m_session_start, jname);
+    (*env)->DeleteLocalRef(env, jname);
+    check_exception(env, "onSessionStart");
 }
 
-static void cb_conn_destroy(void *cls) {
-    (void)cls;
-    pthread_mutex_lock(&g_clock_lock);
-    if (--g_open_connections <= 0) {
-        g_open_connections = 0;
-        g_remote_clock_offset = 0; /* the next sender brings its own clock */
-    }
-    pthread_mutex_unlock(&g_clock_lock);
-    call_void(m_conn_destroy, "onConnDestroy");
-}
+static void cb_session_end(void *cls) { (void)cls; call_void(m_session_end, "onSessionEnd"); }
 
 static void cb_conn_reset(void *cls, int reason) {
     (void)cls;
@@ -209,19 +229,19 @@ static void cb_conn_feedback(void *cls) { (void)cls; }
 static void cb_report_client_request(void *cls, char *deviceid, char *model, char *name,
                                      bool *admit) {
     (void)cls;
-    /* Access control is the pin, but not all of it happens before SETUP gets
-       here. With "Allow audio without a code" on (open_audio, the default),
-       an unpaired sender that skips pair-verify reaches SETUP, and only its
-       mirroring stream is refused, inside the streams loop. A sender that
-       does run pair-verify with an unknown key is refused there, whatever
+    /* Access control is the pin, and the library applies it, but reaching
+       here does not mean the sender is paired: with "Allow audio without a
+       code" on (open_audio, the default), one that skips pair-verify gets this
+       far. Its mirroring is refused later, before anything is set up. One that
+       runs pair-verify with an unknown key is refused there, whatever
        open_audio says. See pin_gate in lib/raop_handlers.h. */
     *admit = true;
     JNIEnv *env = env_for_thread();
     if (env == NULL || g_host == NULL)
         return;
-    jstring jname = (*env)->NewStringUTF(env, name ? name : "");
-    jstring jmodel = (*env)->NewStringUTF(env, model ? model : "");
-    jstring jid = (*env)->NewStringUTF(env, deviceid ? deviceid : "");
+    jstring jname = to_text(env, name);
+    jstring jmodel = to_text(env, model);
+    jstring jid = to_text(env, deviceid);
     (*env)->CallVoidMethod(env, g_host, m_client, jname, jmodel, jid);
     (*env)->DeleteLocalRef(env, jname);
     (*env)->DeleteLocalRef(env, jmodel);
@@ -258,14 +278,13 @@ static void cb_register_client(void *cls, const char *device_id, const char *pk,
     JNIEnv *env = env_for_thread();
     if (env == NULL || g_host == NULL || pk == NULL)
         return;
-    jstring jid = (*env)->NewStringUTF(env, device_id ? device_id : "");
+    jstring jid = to_text(env, device_id ? device_id : "");
     jstring jpk = (*env)->NewStringUTF(env, pk);
-    jstring jname = name ? (*env)->NewStringUTF(env, name) : NULL;
+    jstring jname = to_text(env, name);
     (*env)->CallVoidMethod(env, g_host, m_register_client, jid, jpk, jname);
     (*env)->DeleteLocalRef(env, jid);
     (*env)->DeleteLocalRef(env, jpk);
-    if (jname != NULL)
-        (*env)->DeleteLocalRef(env, jname);
+    (*env)->DeleteLocalRef(env, jname);
     check_exception(env, "onRegisterClient");
 }
 
@@ -314,6 +333,8 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     if (env == NULL || g_host == NULL)
         return;
     jbyteArray frame = to_bytes(env, data->data, data->data_len);
+    if (frame == NULL)
+        return;
     (*env)->CallVoidMethod(env, g_host, m_video_frame, frame, (jlong)pts,
                            (jboolean)data->is_h265);
     (*env)->DeleteLocalRef(env, frame);
@@ -439,6 +460,8 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
             pcm[i] = (int16_t) ((src[2 * i] << 8) | src[2 * i + 1]);
         }
         jbyteArray arr = to_bytes(env, pcm, samples * 2);
+        if (arr == NULL)
+            return;
         (*env)->CallVoidMethod(env, g_host, m_audio_pcm, arr, (jlong)pts);
         (*env)->DeleteLocalRef(env, arr);
         check_exception(env, "onAudioPcm");
@@ -464,11 +487,15 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
         if (out_bytes <= 0)
             return;
         jbyteArray arr = to_bytes(env, pcm, out_bytes);
+        if (arr == NULL)
+            return;
         (*env)->CallVoidMethod(env, g_host, m_audio_pcm, arr, (jlong)pts);
         (*env)->DeleteLocalRef(env, arr);
         check_exception(env, "onAudioPcm");
     } else {
         jbyteArray arr = to_bytes(env, data->data, data->data_len);
+        if (arr == NULL)
+            return;
         (*env)->CallVoidMethod(env, g_host, m_audio_encoded, arr, (jlong)pts, (jint)data->ct);
         (*env)->DeleteLocalRef(env, arr);
         check_exception(env, "onAudioEncoded");
@@ -563,8 +590,8 @@ static bool cache_methods(JNIEnv *env, jobject host) {
     }
     M(m_nsd_register, "nsdRegister", "(Ljava/lang/String;Ljava/lang/String;I[B)I");
     M(m_nsd_unregister, "nsdUnregister", "(I)V");
-    M(m_conn_init, "onConnInit", "()V");
-    M(m_conn_destroy, "onConnDestroy", "()V");
+    M(m_session_start, "onSessionStart", "(Ljava/lang/String;)V");
+    M(m_session_end, "onSessionEnd", "()V");
     M(m_conn_reset, "onConnReset", "(I)V");
     M(m_client, "onClient", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     M(m_video_codec, "onVideoCodec", "(Z)V");
@@ -591,6 +618,10 @@ static bool cache_methods(JNIEnv *env, jobject host) {
 }
 
 static void stop_locked(void) {
+    /* The server answers GET /info out of the records unregistering frees,
+       so it stops first. raop_destroy stops it again, which is harmless. */
+    if (g_raop != NULL)
+        raop_stop_httpd(g_raop);
     if (g_dnssd != NULL) {
         dnssd_unregister_raop(g_dnssd);
         dnssd_unregister_airplay(g_dnssd);
@@ -612,7 +643,6 @@ static void stop_locked(void) {
     pthread_mutex_unlock(&g_alac_lock);
     pthread_mutex_lock(&g_clock_lock);
     g_remote_clock_offset = 0;
-    g_open_connections = 0;
     pthread_mutex_unlock(&g_clock_lock);
 }
 
@@ -654,8 +684,8 @@ JNIEXPORT jint JNICALL Java_org_lineageos_tv_airplay_UxPlay_nativeStart(
 
     raop_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
-    cbs.conn_init = cb_conn_init;
-    cbs.conn_destroy = cb_conn_destroy;
+    cbs.session_start = cb_session_start;
+    cbs.session_end = cb_session_end;
     cbs.conn_reset = cb_conn_reset;
     cbs.conn_feedback = cb_conn_feedback;
     cbs.audio_process = cb_audio_process;
@@ -725,12 +755,12 @@ JNIEXPORT jint JNICALL Java_org_lineageos_tv_airplay_UxPlay_nativeStart(
     raop_set_tcp_ports(g_raop, tcp);
     raop_set_udp_ports(g_raop, udp);
     unsigned short port = raop_get_port(g_raop);
+    raop_set_dnssd(g_raop, g_dnssd); /* before a request can arrive to use it */
     if (raop_start_httpd(g_raop, &port) < 0) {
         ALOGE("could not start the AirPlay server");
         goto fail;
     }
     raop_set_port(g_raop, port);
-    raop_set_dnssd(g_raop, g_dnssd);
 
     if (dnssd_register_raop(g_dnssd, port) != 0)
         ALOGW("could not advertise _raop._tcp");
@@ -807,6 +837,18 @@ JNIEXPORT void JNICALL Java_org_lineageos_tv_airplay_UxPlay_nativeStop(JNIEnv *e
 
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK)
+        return JNI_ERR;
+    jclass string = (*env)->FindClass(env, "java/lang/String");
+    jstring utf8 = (*env)->NewStringUTF(env, "UTF-8");
+    if (string == NULL || utf8 == NULL)
+        return JNI_ERR;
+    m_string_init = (*env)->GetMethodID(env, string, "<init>", "([BLjava/lang/String;)V");
+    if (m_string_init == NULL)
+        return JNI_ERR;
+    g_string = (*env)->NewGlobalRef(env, string);
+    g_utf8 = (*env)->NewGlobalRef(env, utf8);
     g_vm = vm;
     pthread_key_create(&g_env_key, detach_on_exit);
     return JNI_VERSION_1_6;

@@ -80,7 +80,8 @@ int rsa_aeskey_decrypt(const unsigned char *input, int inlen,
 int rsa_auth_sign(const unsigned char *input, int inlen,
                   unsigned char *output, int outlen);
   
-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
+/* 0, or -1 if the peer's key gives no secret worth having */
+int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
 
 // GCM AES 128
 

@@ -20,6 +20,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 
 #include "raop_rtp.h"
@@ -171,10 +172,13 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
         return NULL;
     }
     if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+        raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp);
         return NULL;
     }
 
+    raop_rtp->csock = -1;
+    raop_rtp->dsock = -1;
     raop_rtp->running = 0;
     raop_rtp->joined = 1;
     raop_rtp->flush = NO_FLUSH;
@@ -344,11 +348,11 @@ raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
         if (raop_rtp->callbacks.audio_remote_control_id) {
             raop_rtp->callbacks.audio_remote_control_id(raop_rtp->callbacks.cls, dacp_id, active_remote_header);
         }
-        free(dacp_id);
-        free(active_remote_header);
-        dacp_id = NULL;
-        active_remote_header = NULL;
     }
+    free(dacp_id);
+    free(active_remote_header);
+    dacp_id = NULL;
+    active_remote_header = NULL;
 
     if (progress_changed) {
         if (raop_rtp->callbacks.audio_set_progress) {
@@ -383,14 +387,11 @@ raop_rtp_thread_udp(void *arg)
 {
     raop_rtp_t *raop_rtp = arg;
     unsigned char packet[RAOP_PACKET_LEN];
-    unsigned int packetlen = 0;
+    int packetlen = 0;    /* -1 when recvfrom fails */
     struct sockaddr_storage saddr;
     socklen_t saddrlen = 0;
     bool got_remote_control_saddr = false;
     uint64_t video_arrival_offset = 0;
-
-    /* initial audio stream has no data */    
-    unsigned char no_data_marker[] = {0x00, 0x68, 0x34, 0x00 };
 
     assert(raop_rtp);
     bool logger_debug = (logger_get_level(raop_rtp->logger) >= LOGGER_DEBUG);
@@ -443,6 +444,7 @@ raop_rtp_thread_udp(void *arg)
             continue;
         } else if (ret == -1) {
             int sock_err = SOCKET_GET_ERROR();
+            if (sock_err == SOCKET_ERRORNAME(EINTR)) continue;  /* a signal, not a failure */
             logger_log(raop_rtp->logger, LOGGER_ERR,
                        "raop_rtp error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
             break;
@@ -461,18 +463,21 @@ raop_rtp_thread_udp(void *arg)
             } else {
                 packetlen = recvfrom(raop_rtp->csock, (char *)packet, sizeof(packet), 0, NULL, NULL);
             }
+            if (packetlen < 2) {
+                /* an error, or too short to say what it is; see to the data socket next time round */
+                continue;
+            }
             int type_c = packet[1] & ~0x80;
             logger_log(raop_rtp->logger, LOGGER_DEBUG, "\nraop_rtp type_c 0x%02x, packetlen = %d", type_c, packetlen);
 
             if (type_c == 0x56 && packetlen >= 8) {
 	        /* Handle resent data packet, which begins at offset 4 of these packets */
                 unsigned char *resent_packet =  &packet[4];
-                unsigned int resent_packetlen = packetlen - 4;
+                int resent_packetlen = packetlen - 4;
                 unsigned short seqnum = byteutils_get_short_be(resent_packet, 2);
                 if (resent_packetlen >= 12) {
                     logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp resent audio packet: seqnum=%u", seqnum);
-                    int result = raop_buffer_enqueue(raop_rtp->buffer, resent_packet, resent_packetlen, 1);
-                    assert(result >= 0);
+                    raop_buffer_enqueue(raop_rtp->buffer, resent_packet, resent_packetlen, 1);
                 } else if (logger_debug) {
                     /* type_c = 0x56 packets  with length 8 have been reported */
                     char *str = utils_data_to_string(packet, packetlen, 16);
@@ -569,14 +574,13 @@ raop_rtp_thread_udp(void *arg)
             }
             //logger_log(raop_rtp->logger, LOGGER_INFO, "Would have data packet in queue");
             // Receiving audio data here
-            saddrlen = sizeof(saddr);
             packetlen = recvfrom(raop_rtp->dsock, (char *)packet, sizeof(packet), 0, NULL, NULL);
             // rtp payload type
             //int type_d = packet[1] & ~0x80;
             //logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp_thread_udp type_d 0x%02x, packetlen = %d", type_d, packetlen);
 	    
             if (packetlen < 12)  {
-                if (logger_debug) {
+                if (packetlen > 1 && logger_debug) {
                     char *str = utils_data_to_string(packet, packetlen, 16);
                     logger_log(raop_rtp->logger, LOGGER_DEBUG, "Received short type_d = 0x%2x  packet with length %d:\n%s",
                                packet[1] & ~0x80, packetlen, str);
@@ -595,16 +599,12 @@ raop_rtp_thread_udp(void *arg)
                  raop_rtp->initial_sync = true;
             }	    
 
-            if (packetlen == 12 ||(packetlen == 16 && memcmp(packet + 12, no_data_marker, 4) == 0)) {
-                /* this is a "no data" packet */
-	        /* the first such packet could be used to provide the initial rtptime and seqnum formerly given in the RECORD request */
-                continue;
-            }
-	    
+            /* "no data" packets go in too, to keep the sequence whole: see raop_buffer_enqueue. The first of them
+             * could be used to provide the initial rtptime and seqnum formerly given in the RECORD request */
+
             if (raop_rtp->ct == 2 && packetlen == 44)  continue;   /* ignore the ALAC packets with format information only. */
 
-            int result = raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1);
-            assert(result >= 0);
+            raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1);
 
             if (!raop_rtp->initial_sync) {
                 /* wait until the first sync before dequeing ALAC */
@@ -688,6 +688,17 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
        22675 is a 32.5 ppm rate error. */
     raop_rtp->rtp_clock_rate = (double) SECOND_IN_NSECS / (double) *sr;
 
+    /* Each stream is placed in time by its own syncs. A phone mirroring
+       tears its audio stream down when the sound stops and sets up a new one
+       when it starts again, on the same connection and so on this same
+       object, and until 2026-12-15 the new stream was placed with the old
+       one's last sync: no "first audio rtp sync" was ever logged for it.
+       The thread is not running here, so nothing else reads these. */
+    raop_rtp->initial_sync = false;
+    raop_rtp->rtp_sync = 0;
+    raop_rtp->client_ntp_sync = 0;
+    raop_rtp->presync_packets = 0;
+
     /* Initialize ports and sockets */
     raop_rtp->control_lport = *control_lport;
     raop_rtp->data_lport = *data_lport;
@@ -708,6 +719,17 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     raop_rtp->joined = 0;
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
+    if (!raop_rtp->thread) {
+        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp could not start its thread");
+        raop_rtp->running = 0;
+        raop_rtp->joined = 1;
+        CLOSESOCKET(raop_rtp->csock);
+        CLOSESOCKET(raop_rtp->dsock);
+        raop_rtp->csock = -1;
+        raop_rtp->dsock = -1;
+        *control_lport = 0;
+        *data_lport = 0;
+    }
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -716,7 +738,9 @@ raop_rtp_set_volume(raop_rtp_t *raop_rtp, float volume)
 {
     assert(raop_rtp);
 
-    if (volume > 0.0f) {
+    if (isnan(volume)) {
+        return;
+    } else if (volume > 0.0f) {
         volume = 0.0f;
     } else if (volume < -144.0f) {
         volume = -144.0f;
@@ -738,7 +762,9 @@ raop_rtp_set_metadata(raop_rtp_t *raop_rtp, const char *data, int datalen)
         return;
     }
     unsigned char *metadata = (unsigned char *) malloc(datalen);
-    assert(metadata);
+    if (!metadata) {
+        return;
+    }
     memcpy(metadata, data, datalen);
 
     /* Set metadata in thread instead */
@@ -760,7 +786,9 @@ raop_rtp_set_coverart(raop_rtp_t *raop_rtp, const char *data, int datalen)
         return;
     }
     unsigned char *coverart = (unsigned char *) malloc(datalen);
-    assert(coverart);
+    if (!coverart) {
+        return;
+    }
     memcpy(coverart, data, datalen);
 
     /* Set coverart in thread instead */
@@ -827,10 +855,10 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
 {
     assert(raop_rtp);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
+    /* The thread can have ended by itself. It still has to be joined, or it
+     * leaks and raop_rtp_start_audio will not start another. */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
+    if (raop_rtp->joined) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }

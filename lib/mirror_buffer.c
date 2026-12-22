@@ -92,25 +92,26 @@ mirror_buffer_init(logger_t *logger, const unsigned char *aeskey)
 }
 
 void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input, unsigned char* output, int inputLen) {
-    // Start decrypting
-    if (mirror_buffer->nextDecryptCount > 0) {//mirror_buffer->nextDecryptCount = 10
-        for (int i = 0; i < mirror_buffer->nextDecryptCount; i++) {
-            output[i] = (input[i] ^ mirror_buffer->og[(16 - mirror_buffer->nextDecryptCount) + i]);
-        }
+    // Start with what is left of the last block's keystream. The packet can be shorter than that.
+    int leftover = mirror_buffer->nextDecryptCount;
+    int used = (leftover < inputLen ? leftover : inputLen);
+    for (int i = 0; i < used; i++) {
+        output[i] = (input[i] ^ mirror_buffer->og[(16 - leftover) + i]);
+    }
+    mirror_buffer->nextDecryptCount = leftover - used;
+    if (used == inputLen) {
+        return;
     }
     // Handling encrypted bytes
-    int encryptlen = ((inputLen - mirror_buffer->nextDecryptCount) / 16) * 16;
+    int encryptlen = ((inputLen - used) / 16) * 16;
     // Aes decryption
     aes_ctr_start_fresh_block(mirror_buffer->aes_ctx);
-    aes_ctr_decrypt(mirror_buffer->aes_ctx, input + mirror_buffer->nextDecryptCount,
-                    input + mirror_buffer->nextDecryptCount, encryptlen);
+    aes_ctr_decrypt(mirror_buffer->aes_ctx, input + used, input + used, encryptlen);
     // Copy to output
-    memcpy(output + mirror_buffer->nextDecryptCount, input + mirror_buffer->nextDecryptCount, encryptlen);
-    // int outputlength = mirror_buffer->nextDecryptCount + encryptlen;
+    memcpy(output + used, input + used, encryptlen);
     // Processing remaining length
-    int restlen = (inputLen - mirror_buffer->nextDecryptCount) % 16;
+    int restlen = (inputLen - used) % 16;
     int reststart = inputLen - restlen;
-    mirror_buffer->nextDecryptCount = 0;
     if (restlen > 0) {
         memset(mirror_buffer->og, 0, 16);
         memcpy(mirror_buffer->og, input + reststart, restlen);
@@ -118,7 +119,6 @@ void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input,
         for (int j = 0; j < restlen; j++) {
             output[reststart + j] = mirror_buffer->og[j];
         }
-        //outputlength += restlen;
         mirror_buffer->nextDecryptCount = 16 - restlen;// Difference 16-6=10 bytes
     }
 }

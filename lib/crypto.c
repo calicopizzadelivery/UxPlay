@@ -242,8 +242,9 @@ void x25519_key_destroy(x25519_key_t *key) {
     }
 }
 
-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
+int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
     EVP_PKEY_CTX *pctx;
+    int ret = 0;
 
     assert(ours);
     assert(theirs);
@@ -258,10 +259,15 @@ void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_ke
     if (!EVP_PKEY_derive_set_peer(pctx, theirs->pkey)) {
         handle_error(__func__);
     }
-    if (!EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE})) {
-        handle_error(__func__);
+    /* This one is the peer's doing: a public key of small order (all zeros,
+       for one) makes the secret all zeros, and libcrypto refuses it. It must
+       not end the program, which is what handle_error() does. */
+    if (EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE}) <= 0) {
+        ERR_clear_error();
+        ret = -1;
     }
     EVP_PKEY_CTX_free(pctx);
+    return ret;
 }
 
 // GCM AES 128

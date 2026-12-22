@@ -176,10 +176,12 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
     if (datalen < 12 || datalen > RAOP_PACKET_LEN) {
         return -1;
     }
-    /* before time is synchronized, some empty data packets are sent */
-    if (datalen == 12 || (datalen == 16 && !memcmp(&data[12], empty_packet_marker, 4))) {
-        return 0;
-    }
+    /* A sender with nothing to play still sends packets, empty or with the
+       marker, numbered like the rest. They have to take their place in the
+       sequence: with holes there instead, the buffer asks for them to be sent
+       again, gets the same nothing, and holds back what follows until it is
+       full, which takes seconds. raop_buffer_dequeue steps over them. */
+    bool no_data = (datalen == 12 || (datalen == 16 && !memcmp(&data[12], empty_packet_marker, 4)));
     int payload_size = datalen - 12;
 
     /* Get correct seqnum for the packet */
@@ -207,15 +209,23 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
         return 0;
     }
 
+    /* payload_data == NULL in an entry that is filled says "no data" */
+    void *payload_data = NULL;
+    if (!no_data) {
+        payload_data = malloc(payload_size);
+        if (!payload_data) {
+            logger_log(raop_buffer->logger, LOGGER_ERR, "raop_buffer: could not allocate %d bytes", payload_size);
+            return 0;
+        }
+        raop_buffer_decrypt(raop_buffer, data, payload_data, payload_size, &entry->payload_size);
+        assert((int) entry->payload_size <= payload_size);
+    }
+
     /* Update the raop_buffer entry header */
     entry->seqnum = seqnum;
     entry->rtp_timestamp = byteutils_get_int_be(data, 4);
+    entry->payload_data = payload_data;
     entry->filled = 1;
-
-    entry->payload_data = malloc(payload_size);
-    int decrypt_ret = raop_buffer_decrypt(raop_buffer, data, entry->payload_data, payload_size, &entry->payload_size);
-    assert(decrypt_ret >= 0);
-    assert((int) entry->payload_size <= payload_size);
 
     /* Update the raop_buffer seqnums */
     if (raop_buffer->is_empty) {
@@ -232,6 +242,16 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
 void *
 raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *rtp_timestamp, unsigned short *seqnum, int no_resend) {
     assert(raop_buffer);
+
+    /* Packets with no data only held their place in the sequence */
+    while (!raop_buffer->is_empty && seqnum_cmp(raop_buffer->first_seqnum, raop_buffer->last_seqnum) <= 0) {
+        raop_buffer_entry_t *no_data = &raop_buffer->entries[raop_buffer->first_seqnum % RAOP_BUFFER_LENGTH];
+        if (!no_data->filled || no_data->payload_data) {
+            break;
+        }
+        no_data->filled = 0;
+        raop_buffer->first_seqnum += 1;
+    }
 
     /* Calculate number of entries in the current buffer */
     short entry_count = seqnum_cmp(raop_buffer->last_seqnum, raop_buffer->first_seqnum)+1;

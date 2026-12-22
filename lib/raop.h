@@ -83,6 +83,15 @@ struct raop_callbacks_s {
     /* Optional but recommended callback functions (probably not optional, check this)*/
     void  (*conn_init)(void *cls);
     void  (*conn_destroy)(void *cls);
+    /* Optional. A sender's session: from the SETUP that begins it to its
+       TEARDOWN, or to the end of its connection. There is one at a time, and
+       most connections never have one: a phone that only looks who is there
+       opens several. session_start comes before any of the session's media,
+       and its sender brings a clock of its own. The name is the sender's own
+       words, so not always UTF-8, and NULL if it gave none. By session_end
+       the threads that call audio_process and video_process have finished. */
+    void  (*session_start)(void *cls, const char *name);
+    void  (*session_end)(void *cls);
   //void  (*conn_teardown)(void *cls, bool *teardown_96, bool *teardown_110 ); /*not used */
     void  (*audio_flush)(void *cls);
     void  (*video_flush)(void *cls);

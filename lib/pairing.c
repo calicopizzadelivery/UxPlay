@@ -34,6 +34,7 @@ typedef struct srp_s {
     unsigned char verifier[SRP_VERIFIER_SIZE];
     unsigned char session_key[SRP_SESSION_KEY_SIZE];
     unsigned char private_key[SRP_PRIVATE_KEY_SIZE];
+    bool proved;   /* the client's proof was checked: session_key is agreed */
 } srp_t;
 
 struct pairing_s {
@@ -110,11 +111,12 @@ pairing_get_ecdh_secret_key(pairing_session_t *session, unsigned char ecdh_secre
 {
     assert(session);
     switch (session->status) {
-    case STATUS_INITIAL:
-        return 0;
-    default:
+    case STATUS_HANDSHAKE:
+    case STATUS_FINISHED:
         memcpy(ecdh_secret, session->ecdh_secret, X25519_KEY_SIZE);
         return 1;
+    default:
+        return 0;   /* no secret has been agreed */
     }
 }
 
@@ -166,6 +168,18 @@ pairing_session_is_verified(pairing_session_t *session)
     return session->status == STATUS_FINISHED;
 }
 
+static void
+pairing_session_reset_keys(pairing_session_t *session)
+{
+    ed25519_key_destroy(session->ed_theirs);
+    session->ed_theirs = NULL;
+    x25519_key_destroy(session->ecdh_ours);
+    session->ecdh_ours = NULL;
+    x25519_key_destroy(session->ecdh_theirs);
+    session->ecdh_theirs = NULL;
+    memset(session->ecdh_secret, 0, sizeof(session->ecdh_secret));
+}
+
 int
 pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_key[X25519_KEY_SIZE],
                           const unsigned char ed_key[ED25519_KEY_SIZE])
@@ -176,12 +190,19 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
         return -1;
     }
 
+    /* A client may start again without finishing. */
+    pairing_session_reset_keys(session);
+    session->status = STATUS_SETUP;
+
     session->ecdh_theirs = x25519_key_from_raw(ecdh_key);
     session->ed_theirs = ed25519_key_from_raw(ed_key);
 
     session->ecdh_ours = x25519_key_generate();
 
-    x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs);
+    if (x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs) < 0) {
+        pairing_session_reset_keys(session);
+        return -2;
+    }
 
     session->status = STATUS_HANDSHAKE;
     return 0;
@@ -507,7 +528,7 @@ random_pin() {
 
 int
 srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
-             const char **salt, int *len_salt, const char **pk, int *len_pk) {
+             const char **salt, int *len_salt, char **pk, int *len_pk) {
     if (strlen(device_id) > SRP_USERNAME_SIZE) {
         return -1;
     }
@@ -538,14 +559,19 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
                                        (const unsigned char **) &srp_s, &len_s,
                                        (const unsigned char **) &srp_v, &len_v,
                                        NULL, NULL);
-    if (len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
+    /* They are numbers, written without leading zeros: about one in 256 of
+       each is a byte short. The salt goes out just as long as it came, since
+       both sides hash it that way; in here both are padded to full size. */
+    if (!srp_s || !srp_v || len_s <= 0 || len_s > SRP_SALT_SIZE || len_v <= 0 || len_v > SRP_VERIFIER_SIZE) {
+        free(srp_s);
+        free(srp_v);
         return -3;
     }
 
-    memcpy(session->srp->salt, srp_s, SRP_SALT_SIZE);
-    memcpy(session->srp->verifier, srp_v, SRP_VERIFIER_SIZE);
+    memcpy(session->srp->salt + SRP_SALT_SIZE - len_s, srp_s, len_s);
+    memcpy(session->srp->verifier + SRP_VERIFIER_SIZE - len_v, srp_v, len_v);
 
-    *salt = (char *) session->srp->salt;
+    *salt = (char *) session->srp->salt + SRP_SALT_SIZE - len_s;
     *len_salt = len_s;
 
     srp_create_server_ephemeral_key(SRP_SHA, SRP_NG,
@@ -553,6 +579,12 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
                                     srp_b, len_b,
                                     (const unsigned char **) &srp_B, &len_B,
                                     NULL, NULL, 1);
+
+    free(srp_s);
+    free(srp_v);
+    if (!srp_B) {
+        return -4;
+    }
 
     *pk = (char *) srp_B;
     *len_pk = len_B;
@@ -580,6 +612,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
         return -4;  /* nothing armed: no proof was compared */
     }
     b = session->srp->private_key;
+    session->srp->proved = false;
 
     struct SRPVerifier *verifier = srp_verifier_new(SRP_SHA, SRP_NG, (const char *) session->username,
                                                     (const unsigned char *) session->srp->salt, SRP_SALT_SIZE,
@@ -624,6 +657,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
         return -2;
     }
     memcpy(session->srp->session_key, session_key, len_K);
+    session->srp->proved = true;
     memcpy(proof, M2, len_M);
     *proof_len = len_M;
     srp_verifier_delete(verifier);
@@ -639,6 +673,13 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
 
     if (!session || !session->srp) {
         return -4;  /* nothing armed: no proof was compared */
+    }
+    if (!session->srp->proved) {
+        /* Step 3 without step 2, which is where the pin is compared. The
+           session key is still all zeros, so anyone could have sealed this. */
+        free(session->srp);
+        session->srp = NULL;
+        return -4;
     }
 
     const char *salt = "Pair-Setup-AES-Key";
@@ -680,6 +721,10 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     aesIV[15]++;
     int epk_len = gcm_encrypt(pk, ED25519_KEY_SIZE, epk, aesKey, aesIV, auth_tag);
     return epk_len;    
+}
+
+bool pairing_session_check_pin_paired_key(pairing_session_t *session, const unsigned char pk[ED25519_KEY_SIZE]) {
+    return session && session->pair_setup && !memcmp(session->client_pk, pk, ED25519_KEY_SIZE);
 }
 
 void get_pairing_session_client_data(pairing_session_t *session, char **username, char **client_pk64) {

@@ -56,7 +56,7 @@ void pairing_destroy(pairing_t *pairing);
 int pairing_get_ecdh_secret_key(pairing_session_t *session, unsigned char ecdh_secret[X25519_KEY_SIZE]);
 
 int srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
-		 const char **salt, int *len_salt, const char **pk, int *len_pk);
+		 const char **salt, int *len_salt, char **pk, int *len_pk);  /* free *pk after use */
 /* 0 ok; -1 the proof was compared and rejected (a real guess); -2 bad
    session key length; -3 malformed proof length; -4 nothing was compared. */
 int srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
@@ -64,6 +64,8 @@ int srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const uns
 int srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing, unsigned char *epk,
                            unsigned char *auth_tag);
 void get_pairing_session_client_data(pairing_session_t *session, char **username, char **client_pk);
+/* True if this very key proved the pin on this connection. */
+bool pairing_session_check_pin_paired_key(pairing_session_t *session, const unsigned char pk[ED25519_KEY_SIZE]);
 void ed25519_pk_to_base64(const unsigned char *pk, char **pk64);
 int pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, const char *client_data, unsigned char *nonce, int len);
 bool pairing_digest_verify(const char *method, const char * authorization, const char *password);

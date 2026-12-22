@@ -119,6 +119,12 @@ fairplay_decrypt(fairplay_t *fp, const unsigned char input[72], unsigned char ou
                    fp->version);
         return -1;
     }
+    if (fp->keymsg[12] > 3) {
+        /* The client's mode byte again (see fairplay_setup): playfair indexes
+           tables of four with it, up to 36 KB past their end. */
+        logger_log(fp->logger, LOGGER_ERR, "fairplay: mode %d out of range", fp->keymsg[12]);
+        return -1;
+    }
 
     playfair_decrypt(fp->keymsg, (unsigned char *) input, output);
     return 0;

@@ -20,6 +20,33 @@
 #include <assert.h>
 
 #include "compat.h"
+#include "netutils.h"
+
+#ifdef _WIN32
+#define CAST (char *)
+/* are these keepalive settings for WIN32 correct? */
+/* (taken from https://github.com/wegank/ludimus)  */
+#define TCP_KEEPALIVE 3
+#define TCP_KEEPCNT 16
+#define TCP_KEEPIDLE TCP_KEEPALIVE
+#define TCP_KEEPINTVL 17
+#else
+#include <netinet/tcp.h>
+#define CAST
+#endif
+
+/* for MacOS, where SOL_TCP and TCP_KEEPIDLE are not defined */
+#if !defined(SOL_TCP) && defined(IPPROTO_TCP)
+#define SOL_TCP IPPROTO_TCP
+#endif
+#if !defined(TCP_KEEPIDLE) && defined(TCP_KEEPALIVE)
+#define TCP_KEEPIDLE TCP_KEEPALIVE
+#endif
+
+/* for OpenBSD, where TCP_KEEPIDLE and TCP_KEEPALIVE are not defined */
+#if !defined(TCP_KEEPIDLE) && !defined(TCP_KEEPALIVE)
+#define TCP_KEEPIDLE SO_KEEPALIVE
+#endif
 
 int
 netutils_init()
@@ -211,4 +238,41 @@ netutils_parse_address(int family, const char *src, void *dst, int dstlen)
     }
     freeaddrinfo(result);
     return length;
+}
+
+/* recv, send and accept return at once, with EAGAIN when they have nothing to do */
+int
+netutils_set_nonblocking(int fd)
+{
+#ifdef _WIN32
+    u_long on = 1;
+#else
+    int on = 1;
+#endif
+    return IOCTLSOCKET(fd, FIONBIO, &on);
+}
+
+/* A TCP connection whose other end has vanished (a phone that lost its power or
+   its Wi-Fi) looks just like a quiet one. With this set, the kernel asks: first
+   after `idle` seconds without a word, then every `interval` seconds, and
+   `count` questions without an answer close the connection.
+   Returns -1 if any of it could not be set. */
+int
+netutils_set_keepalive(int fd, int idle, int interval, int count)
+{
+    int on = 1;
+    int ret = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, CAST &on, sizeof(on));
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPIDLE, CAST &idle, sizeof(idle)) < 0) {
+        ret = -1;
+    }
+/* OpenBSD does not have these options.  */
+#ifndef __OpenBSD__
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, CAST &interval, sizeof(interval)) < 0) {
+        ret = -1;
+    }
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPCNT, CAST &count, sizeof(count)) < 0) {
+        ret = -1;
+    }
+#endif
+    return ret;
 }

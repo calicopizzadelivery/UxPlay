@@ -21,5 +21,7 @@ void netutils_cleanup();
 int netutils_init_socket(unsigned short *port, int use_ipv6, int use_udp);
 unsigned char *netutils_get_address(void *sockaddr, int *length, unsigned int *zone_id, unsigned short *port);
 int netutils_parse_address(int family, const char *src, void *dst, int dstlen);
+int netutils_set_nonblocking(int fd);
+int netutils_set_keepalive(int fd, int idle, int interval, int count);
 
 #endif

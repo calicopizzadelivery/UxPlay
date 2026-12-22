@@ -31,6 +31,7 @@
 #include "compat.h"
 #include "raop_rtp_mirror.h"
 #include "raop_ntp.h"
+#include "utils.h"
 
 
 /* libplist-2.3.0  API change */
@@ -158,8 +159,96 @@ struct raop_conn_s {
     /* In pin mode: this client proved the pin on this connection, or
        pair-verify found its key among the registered ones. */
     bool pin_verified;
+    /* It has not, and was let past the gate for sound; logged only once. */
+    bool open_audio_logged;
+
+    /* This connection's sender is the one being played: see raop_begin_session. */
+    bool session_active;
+    /* What it calls itself, or NULL. */
+    char *client_name;
 };
 typedef struct raop_conn_s raop_conn_t;
+
+/* One sender is played at a time, and the newest wins: a shared television is
+   no use if whoever used it last can hold on to it.
+
+   This is called at SETUP, once the sender is past the pin gate and is about
+   to be given something to stream to. It used to happen on a connection's
+   first request, which let any device on the network end a session with a
+   bare OPTIONS (RAIL 25). Narrowing that to requests that begin a session did
+   not work: it still looked at the first request only, and every real sender
+   opens with OPTIONS or GET /info, so a real one no longer took over at all.
+   Both sessions then stayed, and fed one renderer.
+
+   Returns false, with the reply filled in, if there is another session and
+   "nohold" is off. */
+static bool
+raop_begin_session(raop_conn_t *conn, http_response_t *response)
+{
+    raop_t *raop = conn->raop;
+
+    if (httpd_has_other_session(raop->httpd, conn)) {
+        char ipaddr[40] = { '\0' };
+        utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
+        if (!httpd_nohold(raop->httpd)) {
+            logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
+            http_response_init(response, "RTSP/1.0", 409, "Conflict: Server is connected to another client");
+            return false;
+        }
+        logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
+        httpd_remove_other_sessions(raop->httpd, conn);
+        if (raop->hls_support) {
+            /* and the AirPlay video connections that went with it */
+            httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
+            httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
+            httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
+        }
+        if (raop->callbacks.video_reset) {
+            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
+        }
+    }
+
+    conn->session_active = true;
+    if (raop->callbacks.session_start) {
+        raop->callbacks.session_start(raop->callbacks.cls, conn->client_name);
+    }
+    return true;
+}
+
+/* Stop whatever this connection is streaming, and end its session if it had
+   one. The order matters: rtp and mirror both keep the raop_ntp pointer, and
+   their threads use it until they are joined. */
+static void
+raop_end_session(raop_conn_t *conn)
+{
+    raop_t *raop = conn->raop;
+
+    if (conn->raop_rtp) {
+        raop_rtp_destroy(conn->raop_rtp);
+        conn->raop_rtp = NULL;
+    }
+    if (conn->raop_rtp_mirror) {
+        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+        conn->raop_rtp_mirror = NULL;
+    }
+    if (conn->raop_ntp) {
+        raop_ntp_destroy(conn->raop_ntp);
+        conn->raop_ntp = NULL;
+    }
+    if (conn->session_active) {
+        conn->session_active = false;
+        if (raop->callbacks.session_end) {
+            raop->callbacks.session_end(raop->callbacks.cls);
+        }
+    }
+}
+
+static bool
+conn_has_session(void *ptr)
+{
+    raop_conn_t *conn = ptr;
+    return conn->session_active;
+}
 
 #include "raop_handlers.h"
 #include "http_handlers.h"
@@ -261,7 +350,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
 
 #define MAX_HDR_FIELDS 20
 #define MAX_HDR_FIELD_LEN 64
-#define MAX_HDR_VALUE_LEN 1024
+#define MAX_HDR_VALUE_LEN 4096
     /*impose limits on header sizes to defend against DOS attacks */
     size_t max_field_len, max_value_len;
     int num_fields;
@@ -344,56 +433,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     }
 
     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+    if (client_session_id && conn->client_session_id && strcmp(client_session_id, conn->client_session_id)) {
+        logger_log(raop->logger, LOGGER_ERR, "rejecting request with unexpected X-Apple-Session-ID header");
+        *response = http_response_create();
+        http_response_init(*response, protocol, 400, "Bad Request");
+        goto finish;
+    }
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
 
     if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
         if (cseq || ble) {
-            if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
-                char ipaddr[40] = { '\0' };
-                utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
-
-                /* RAIL 25. Displacing whoever is watching is a big thing to do
-                   on behalf of an unauthenticated stranger, and it used to
-                   happen on ANY request carrying a CSeq header -- a bare
-                   OPTIONS from anyone on the LAN ended the owner's session.
-
-                   A new sender still takes the television, which is the
-                   intended behaviour for a shared screen, but only on a
-                   request that actually begins a session. Every real sender
-                   opens with one of these; a prober does not. The residual is
-                   that a determined device on the LAN can still displace by
-                   sending a real pairing request, which cannot be closed here:
-                   the eviction happens on first contact, before any
-                   authentication could have taken place. */
-                /* /fp-setup is matched exactly, as the RTSP table does: a
-                   substring also matched /fp-setup2, the AirPlay-video
-                   request, so it ended the owner's session before reaching
-                   its handler. /pair-setup stays a substring on purpose; it
-                   covers /pair-setup-pin. */
-                bool starts_session =
-                    !strcmp(method, "ANNOUNCE") || !strcmp(method, "SETUP") ||
-                    (!strcmp(method, "POST") && url &&
-                     (strstr(url, "/pair-setup") || strstr(url, "/pair-verify") ||
-                      strstr(url, "/pair-pin-start") || !strcmp(url, "/fp-setup")));
-                if (!starts_session) {
-                    logger_log(raop->logger, LOGGER_INFO,
-                               "%s %s from %s while another client is connected:"
-                               " answering, but not taking the session",
-                               method, url ? url : "", ipaddr);
-                } else if (httpd_nohold(raop->httpd)) {
-                    logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
-                    httpd_remove_known_connections(raop->httpd);
-                    if (raop->callbacks.video_reset) {
-                        raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
-                    }
-                } else {
-                    logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
-                    *response = http_response_create();
-                    http_response_init(*response, protocol, 409, "Conflict: Server is connected to another client");
-                    goto finish;
-                }
-            }
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
             conn->connection_type = CONNECTION_TYPE_RAOP;
@@ -484,8 +534,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             if (request_datalen > 0) {
                 /* logger has a buffer limit of 4096 */
                 if (data_is_plist) {
-                    plist_t req_root_node = NULL;
-                    plist_from_bin(request_data, request_datalen, &req_root_node);
+                    plist_t req_root_node = raop_parse_plist(raop, request_data, request_datalen);
                     char * plist_xml = NULL;
                     char * stripped_xml = NULL;
                     uint32_t plist_len = 0;
@@ -515,10 +564,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         free(header_str);
     }
     
-    if (client_session_id) {
-        assert(!strcmp(client_session_id, conn->client_session_id));
-    }
-
     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
     raop_handler_t handler = NULL;
     if (!hls_request && !strcmp(protocol, "RTSP/1.0")) {
@@ -691,19 +736,12 @@ conn_destroy(void *ptr) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }
 
-    if (conn->raop_rtp) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_destroy(conn->raop_rtp);
-    }
-    if (conn->raop_rtp_mirror) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-    }
-    if (conn->raop_ntp) {
-        raop_ntp_destroy(conn->raop_ntp);
-    }
-
-    if (raop->callbacks.video_flush) {
+    /* This is done in case TEARDOWN was not called. Only the connection that
+       is being played has video to flush: for any other, the renderer is
+       showing somebody else's. */
+    bool had_session = conn->session_active;
+    raop_end_session(conn);
+    if (had_session && raop->callbacks.video_flush) {
         raop->callbacks.video_flush(raop->callbacks.cls);
     }
 
@@ -714,6 +752,7 @@ conn_destroy(void *ptr) {
     if (conn->client_session_id) {
         free(conn->client_session_id);
     }
+    free(conn->client_name);
 
     free(conn);
 }
@@ -863,6 +902,7 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
     httpd_cbs.conn_init = &conn_init;
     httpd_cbs.conn_request = &conn_request;
     httpd_cbs.conn_destroy = &conn_destroy;
+    httpd_cbs.conn_has_session = &conn_has_session;
 
     /* Initialize the http daemon, (this will take a copy of httpd_cbs) */
     httpd = httpd_init(raop->logger, &httpd_cbs, nohold);

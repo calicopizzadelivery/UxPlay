@@ -40,15 +40,22 @@ typedef int socklen_t;
 #define WSAENOMEM WSA_NOT_ENOUGH_MEMORY
 #define CLOSESOCKET closesocket
 #define IOCTLSOCKET ioctlsocket 
+#define POLLSOCKETS WSAPoll
 #else
 
 #define CLOSESOCKET close
 #define IOCTLSOCKET ioctl
+#define POLLSOCKETS poll
 
 #define SOCKET_GET_ERROR()      (errno)
 #define SOCKET_SET_ERROR(value) (errno = (value))
 #define SOCKET_ERRORNAME(name)  name
 #define SOCKET_ERROR_STRING(errnum) strerror(errnum)
+#endif
+
+/* writing to a socket whose client has gone is an error, not a signal */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 #endif

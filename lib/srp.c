@@ -703,8 +703,9 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
   if( !v || !B || !b || !tmp1 || !tmp2 || !ctx || !ng )
     goto cleanup_and_exit;
 
-  b = BN_bin2bn(bytes_b, len_b, NULL);
-  
+  if( !BN_bin2bn(bytes_b, len_b, b) )
+    goto cleanup_and_exit;
+
   if (rfc5054_compat)
     k = H_nn_rfc5054(alg, ng->N, ng->N, ng->g);
   else
@@ -732,6 +733,7 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
    BN_bn2bin( B, (unsigned char *) *bytes_B );  
 
  cleanup_and_exit:
+   delete_ng(ng);
    BN_free(v);
    if (k) BN_free(k);
    BN_free(B);
@@ -811,7 +813,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
        BN_rand(b, 256, -1, 0);
 #ifdef APPLE_VARIANT
        } else {
-           b = BN_bin2bn(bytes_b, len_b, NULL);
+           BN_bin2bn(bytes_b, len_b, b);
        }
 #endif
 
@@ -822,6 +824,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
 
        if(!k)
        {
+          free( (void*) ver->username );
           free(ver);
           ver = 0;
           goto cleanup_and_exit;
@@ -848,6 +851,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
 
        if(!u)
        {
+          free( (void*) ver->username );
           free(ver);
           ver = 0;
           goto cleanup_and_exit;
@@ -882,11 +886,13 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
 
        ver->bytes_B = *bytes_B;
     } else {
+       free( (void*) ver->username );
        free(ver);
        ver = 0;
     }
 
  cleanup_and_exit:
+    if (!ver) delete_ng(ng);   /* else it is the verifier's */
     BN_free(s);
     BN_free(v);
     BN_free(A);

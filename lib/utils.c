@@ -230,9 +230,20 @@ char *utils_data_to_text(const char *data, int datalen) {
     return ptr;
 }
 
+/* localtime() keeps its answer in one place for the whole process, and each
+   session has a timing thread of its own that asks. */
+static struct tm local_time(time_t rawtime) {
+    struct tm ts = {0};
+#ifdef _WIN32
+    localtime_s(&ts, &rawtime);
+#else
+    localtime_r(&rawtime, &ts);
+#endif
+    return ts;
+}
+
 void ntp_timestamp_to_time(uint64_t ntp_timestamp, char *timestamp, size_t maxsize) {
-    time_t rawtime = (time_t) (ntp_timestamp / SECOND_IN_NSECS);
-    struct tm ts = *localtime(&rawtime);
+    struct tm ts = local_time((time_t) (ntp_timestamp / SECOND_IN_NSECS));
     assert(maxsize > 29);
 #ifdef _WIN32  /*modification for compiling for Windows */
     strftime(timestamp, 20, "%Y-%m-%d %H:%M:%S", &ts);
@@ -243,8 +254,7 @@ void ntp_timestamp_to_time(uint64_t ntp_timestamp, char *timestamp, size_t maxsi
 }
 
 void ntp_timestamp_to_seconds(uint64_t ntp_timestamp, char *timestamp, size_t maxsize) {
-    time_t rawtime = (time_t) (ntp_timestamp / SECOND_IN_NSECS);
-    struct tm ts = *localtime(&rawtime);
+    struct tm ts = local_time((time_t) (ntp_timestamp / SECOND_IN_NSECS));
     assert(maxsize > 12);
     strftime(timestamp, 3, "%S", &ts);
     snprintf(timestamp + 2, 11,".%9.9lu", (unsigned long) ntp_timestamp % SECOND_IN_NSECS);

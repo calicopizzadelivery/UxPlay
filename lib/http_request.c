@@ -13,6 +13,7 @@
  *
  *==================================================================
  * modified by fduncanh 2021
+ * modified for BearPortExpress 2026
  */
 
 #include <stdlib.h>
@@ -23,39 +24,99 @@
 #include "http_request.h"
 #include "llhttp/llhttp.h"
 
+/* What one request may use, since anyone on the network can send one. The url
+   and the headers share a limit, and each header counts for a little more than
+   its text, so that many tiny ones cost as much as a few long ones. The body
+   has to hold a cover picture, the largest thing a client posts. */
+#define MAX_HEAD_SIZE   (64 * 1024)
+#define HEADER_OVERHEAD 64
+#define MAX_BODY_SIZE   (16 * 1024 * 1024)
+
 struct http_request_s {
     llhttp_t parser;
     llhttp_settings_t parser_settings;
 
-    bool is_reverse;  // if true, this is a reverse-response from client
     const char *method;
     char *url;
     char protocol[9];
+    size_t protocol_len;
+    size_t version_len;
 
     char **headers;
     int headers_size;
     int headers_index;
+    size_t head_size;
 
     char *data;
-    int datalen;
+    size_t datalen;
+    size_t data_size;
 
     int complete;
 };
+
+/* The parser hands over the text in pieces, split wherever the network split
+   it, so every callback below appends to what it already has. */
+
+static int
+refuse(llhttp_t *parser, const char *reason)
+{
+    llhttp_set_error_reason(parser, reason);
+    return HPE_USER;
+}
+
+static int
+append_text(llhttp_t *parser, char **text, const char *at, size_t length)
+{
+    http_request_t *request = parser->data;
+
+    if (length > MAX_HEAD_SIZE - request->head_size) {
+        return refuse(parser, "request headers too large");
+    }
+    request->head_size += length;
+
+    size_t len = *text ? strlen(*text) : 0;
+    char *new_text = realloc(*text, len + length + 1);
+    if (!new_text) {
+        return refuse(parser, "out of memory");
+    }
+    memcpy(new_text + len, at, length);
+    new_text[len + length] = '\0';
+    *text = new_text;
+    return 0;
+}
 
 static int
 on_url(llhttp_t *parser, const char *at, size_t length)
 {
     http_request_t *request = parser->data;
-    int urllen = request->url ? strlen(request->url) : 0;
+    return append_text(parser, &request->url, at, length);
+}
 
-    request->url = realloc(request->url, urllen+length+1);
-    assert(request->url);
+/* protocol holds "HTTP/1.1" or "RTSP/1.0": four letters, a slash that
+   http_request_init has written, and three characters of version */
+static int
+on_protocol(llhttp_t *parser, const char *at, size_t length)
+{
+    http_request_t *request = parser->data;
 
-    request->url[urllen] = '\0';
-    strncat(request->url, at, length);
+    if (length > 4 - request->protocol_len) {
+        return refuse(parser, "protocol name too long");
+    }
+    memcpy(request->protocol + request->protocol_len, at, length);
+    request->protocol_len += length;
+    return 0;
+}
 
-    strncpy(request->protocol, at + length + 1, 8);
+static int
+on_version(llhttp_t *parser, const char *at, size_t length)
+{
+    http_request_t *request = parser->data;
 
+    if (length > 3 - request->version_len) {
+        return refuse(parser, "protocol version too long");
+    }
+    memcpy(request->protocol + 5 + request->version_len, at, length);
+    request->version_len += length;
     return 0;
 }
 
@@ -65,33 +126,27 @@ on_header_field(llhttp_t *parser, const char *at, size_t length)
     http_request_t *request = parser->data;
 
     /* Check if our index is a value */
-    if (request->headers_index%2 == 1) {
+    if (request->headers_index % 2 == 1) {
         request->headers_index++;
     }
 
     /* Allocate space for new field-value pair */
     if (request->headers_index == request->headers_size) {
-        request->headers_size += 2;
-        request->headers = realloc(request->headers,
-                                   request->headers_size*sizeof(char*));
-        assert(request->headers);
-        request->headers[request->headers_index] = NULL;
-        request->headers[request->headers_index+1] = NULL;
+        if (HEADER_OVERHEAD > MAX_HEAD_SIZE - request->head_size) {
+            return refuse(parser, "too many request headers");
+        }
+        request->head_size += HEADER_OVERHEAD;
+
+        char **new_headers = realloc(request->headers, (request->headers_size + 2) * sizeof(char *));
+        if (!new_headers) {
+            return refuse(parser, "out of memory");
+        }
+        request->headers = new_headers;
+        request->headers[request->headers_size++] = NULL;
+        request->headers[request->headers_size++] = NULL;
     }
 
-    /* Allocate space in the current header string */
-    if (request->headers[request->headers_index] == NULL) {
-        request->headers[request->headers_index] = calloc(1, length + 1);
-    } else {
-        request->headers[request->headers_index] = realloc(
-                request->headers[request->headers_index],
-                strlen(request->headers[request->headers_index]) + length + 1
-        );
-    }
-    assert(request->headers[request->headers_index]);
-
-    strncat(request->headers[request->headers_index], at, length);
-    return 0;
+    return append_text(parser, &request->headers[request->headers_index], at, length);
 }
 
 static int
@@ -100,23 +155,14 @@ on_header_value(llhttp_t *parser, const char *at, size_t length)
     http_request_t *request = parser->data;
 
     /* Check if our index is a field */
-    if (request->headers_index%2 == 0) {
+    if (request->headers_index % 2 == 0) {
         request->headers_index++;
     }
-
-    /* Allocate space in the current header string */
-    if (request->headers[request->headers_index] == NULL) {
-        request->headers[request->headers_index] = calloc(1, length + 1);
-    } else {
-        request->headers[request->headers_index] = realloc(
-                request->headers[request->headers_index],
-                strlen(request->headers[request->headers_index]) + length + 1
-        );
+    if (request->headers_index >= request->headers_size) {
+        return refuse(parser, "header value without a name");
     }
-    assert(request->headers[request->headers_index]);
 
-    strncat(request->headers[request->headers_index], at, length);
-    return 0;
+    return append_text(parser, &request->headers[request->headers_index], at, length);
 }
 
 static int
@@ -124,11 +170,28 @@ on_body(llhttp_t *parser, const char *at, size_t length)
 {
     http_request_t *request = parser->data;
 
-    request->data = realloc(request->data, request->datalen + length);
-    assert(request->data);
+    if (length > MAX_BODY_SIZE - request->datalen) {
+        return refuse(parser, "request body too large");
+    }
 
-    memcpy(request->data+request->datalen, at, length);
+    /* one more than the data, for a terminating null */
+    size_t needed = request->datalen + length + 1;
+    if (needed > request->data_size) {
+        size_t new_size = request->data_size ? request->data_size : 1024;
+        while (new_size < needed) {
+            new_size *= 2;
+        }
+        char *new_data = realloc(request->data, new_size);
+        if (!new_data) {
+            return refuse(parser, "out of memory");
+        }
+        request->data = new_data;
+        request->data_size = new_size;
+    }
+
+    memcpy(request->data + request->datalen, at, length);
     request->datalen += length;
+    request->data[request->datalen] = '\0';
     return 0;
 }
 
@@ -139,7 +202,19 @@ on_message_complete(llhttp_t *parser)
 
     request->method = llhttp_method_name(request->parser.method);
     request->complete = 1;
-    return 0;
+
+    /* give back what the last doubling did not need */
+    if (request->data) {
+        char *new_data = realloc(request->data, request->datalen + 1);
+        if (new_data) {
+            request->data = new_data;
+            request->data_size = request->datalen + 1;
+        }
+    }
+
+    /* Stop here: whatever follows is the client's next request, which gets a
+       parser of its own. See http_request_add_data. */
+    return HPE_PAUSED;
 }
 
 http_request_t *
@@ -152,6 +227,8 @@ http_request_init(void)
 
     llhttp_settings_init(&request->parser_settings);
     request->parser_settings.on_url = &on_url;
+    request->parser_settings.on_protocol = &on_protocol;
+    request->parser_settings.on_version = &on_version;
     request->parser_settings.on_header_field = &on_header_field;
     request->parser_settings.on_header_value = &on_header_value;
     request->parser_settings.on_body = &on_body;
@@ -159,7 +236,7 @@ http_request_init(void)
 
     llhttp_init(&request->parser, HTTP_REQUEST, &request->parser_settings);
     request->parser.data = request;
-    request->is_reverse = false;
+    request->protocol[4] = '/';
     return request;
 }
 
@@ -177,17 +254,19 @@ http_request_destroy(http_request_t *request)
     }
 }
 
+/* Returns how many of the bytes belong to this request. A client may send its
+   next request without waiting for the answer, so one read can hold the end of
+   one and the start of another; the caller hands the rest to a new request. */
 int
 http_request_add_data(http_request_t *request, const char *data, int datalen)
 {
     assert(request);
 
-    int ret = llhttp_execute(&request->parser, data, datalen);
-
-    /* support for "Upgrade" to reverse http ("PTTH/1.0") protocol */
-    llhttp_resume_after_upgrade(&request->parser);
-
-    return ret;
+    if (llhttp_execute(&request->parser, data, datalen) == HPE_OK) {
+        return datalen;
+    }
+    const char *end = llhttp_get_error_pos(&request->parser);
+    return (end >= data && end <= data + datalen) ? (int) (end - data) : datalen;
 }
 
 int
@@ -201,19 +280,14 @@ int
 http_request_has_error(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return 0;
-    }
-    return (llhttp_get_errno(&request->parser) != HPE_OK);
+    /* a complete request has paused its parser, which is no error */
+    return (!request->complete && llhttp_get_errno(&request->parser) != HPE_OK);
 }
 
 const char *
 http_request_get_error_name(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
     return llhttp_errno_name(llhttp_get_errno(&request->parser));
 }
 
@@ -221,9 +295,6 @@ const char *
 http_request_get_error_description(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
     return llhttp_get_error_reason(&request->parser);
 }
 
@@ -231,9 +302,6 @@ const char *
 http_request_get_method(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
     return request->method;
 }
 
@@ -241,9 +309,6 @@ const char *
 http_request_get_url(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
     return request->url;
 }
 
@@ -251,9 +316,6 @@ const char *
 http_request_get_protocol(http_request_t *request)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
     return request->protocol;
 }
 
@@ -261,12 +323,9 @@ const char *
 http_request_get_header(http_request_t *request, const char *name)
 {
     assert(request);
-    if (request->is_reverse) {
-        return NULL;
-    }
 
     for (int i = 0; i < request->headers_size; i += 2) {
-        if (!strcmp(request->headers[i], name)) {
+        if (request->headers[i] && !strcmp(request->headers[i], name)) {
             return request->headers[i+1];
         }
     }
@@ -276,23 +335,23 @@ http_request_get_header(http_request_t *request, const char *name)
 size_t
 http_request_header_get_size(http_request_t *request, int *num_fields, size_t *max_field_len, size_t *max_value_len) {
     size_t total = 0;
-    if (max_field_len) {
-        *max_field_len = 0;
-    }
-    if (max_value_len) {
-        *max_value_len = 0;
+    size_t max_len[2] = { 0, 0 };   /* of the names, and of the values */
+
+    for (int i = 0; i < request->headers_size; i++) {
+        size_t len = request->headers[i] ? strlen(request->headers[i]) : 0;
+        total += len;
+        if (len > max_len[i % 2]) {
+            max_len[i % 2] = len;
+        }
     }
     if (num_fields) {
         *num_fields = request->headers_size / 2;
     }
-    for (int i = 0; i < request->headers_size; i +=2) {
-        size_t len = strlen(request->headers[i]);
-        total += len;
-        if (i % 2 == 0 && max_field_len && len > *max_field_len) {
-            *max_field_len = len;
-        } else if (max_value_len && len > *max_value_len) {
-            *max_value_len = len;
-        }
+    if (max_field_len) {
+        *max_field_len = max_len[0];
+    }
+    if (max_value_len) {
+        *max_value_len = max_len[1];
     }
     return total;
 }
@@ -302,7 +361,7 @@ http_request_get_data(http_request_t *request, int *datalen)
 {
     assert(request);
     if (datalen) {
-        *datalen = request->datalen;
+        *datalen = (int) request->datalen;   /* at most MAX_BODY_SIZE */
     }
     return request->data;
 }
@@ -314,13 +373,9 @@ http_request_get_header_string(http_request_t *request, char **header_str)
         *header_str = NULL;
         return 0;
     }
-    if (request->is_reverse) {
-        *header_str = NULL;
-        return 0;
-    }    
     int len = 0;
     for (int i = 0; i < request->headers_size; i++) {
-        len += strlen(request->headers[i]);
+        len += request->headers[i] ? strlen(request->headers[i]) : 0;
         if (i % 2 == 0) {
             len += 2;
         } else {
@@ -328,13 +383,16 @@ http_request_get_header_string(http_request_t *request, char **header_str)
         }
     }
     char *str = (char *) calloc(len+1, sizeof(char));
-    assert(str);
     *header_str = str;
+    if (!str) {
+        return 0;
+    }
     char *p = str;
     int n = len + 1;
     for (int i = 0; i < request->headers_size; i++) {
-        int hlen = strlen(request->headers[i]); 
-        snprintf(p, n, "%s", request->headers[i]);
+        const char *header = request->headers[i] ? request->headers[i] : "";
+        int hlen = strlen(header);
+        snprintf(p, n, "%s", header);
         n -= hlen;
         p += hlen;
         if (i % 2 == 0) {
@@ -349,12 +407,4 @@ http_request_get_header_string(http_request_t *request, char **header_str)
     }
     assert(p == &(str[len]));
     return len;
-}
-
-bool http_request_is_reverse(http_request_t *request) {
-    return request->is_reverse;
-}
-
-void http_request_set_reverse(http_request_t *request) {
-    request->is_reverse = true;
 }
